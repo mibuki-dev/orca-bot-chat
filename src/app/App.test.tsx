@@ -3110,7 +3110,7 @@ describe('Orca Bot Chat UI', () => {
     ];
     for (const icon of icons) {
       const file = new URL(icon.src, 'https://example.invalid').pathname.replace(/^\//, '');
-      const bytes = readFileSync(resolve(process.cwd(), 'public', file));
+      const bytes = readFileSync(resolve(process.cwd(), 'plugin', 'web', file));
       expect(bytes.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
       expect(`${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)}`).toBe(icon.sizes);
     }

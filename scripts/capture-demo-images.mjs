@@ -236,7 +236,7 @@ async function main() {
 
     await captureCover(browser, base, join(OUT_DIR, 'listing-cover.png'));
 
-    const iconSrc = dataUrl(join(ROOT, 'public', 'icon-512.png'));
+    const iconSrc = dataUrl(join(ROOT, 'plugin', 'web', 'icon-512.png'));
     await renderHtml(
       browser,
       bannerHtml({iconSrc, chatSrc}),

@@ -4,7 +4,7 @@ An unofficial chat app for your [Orca](https://orca.dev) bots, made for your pho
 
 English | [Japanese](README.ja.md)
 
-<img src="public/icon-512.png" width="88" alt="Orca Bot Chat icon">
+<img src="plugin/web/icon-512.png" width="88" alt="Orca Bot Chat icon">
 
 <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/answer.gif" width="320" alt="Answering two questions from the Needs You list, one tap each, until the list shrinks">
 

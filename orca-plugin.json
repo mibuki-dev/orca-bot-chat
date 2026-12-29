@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "bot-chat-mobile",
   "name": "Bot Chat for Orca",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Unofficial chat app for your Orca bots, made for your phone. Start it from the sidebar, scan the QR code, and answer every bot's questions in one list.",
   "author": {
     "name": "Mibuki",

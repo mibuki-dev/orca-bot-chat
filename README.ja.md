@@ -4,7 +4,7 @@
 
 [English](README.md) | 日本語
 
-<img src="public/icon-512.png" width="88" alt="Orca Bot Chat のアイコン">
+<img src="plugin/web/icon-512.png" width="88" alt="Orca Bot Chat のアイコン">
 
 <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/answer.gif" width="320" alt="対応待ちの一覧から1件ずつ開いて選択肢を1回押し、2問に答えると一覧が減っていく">
 
