@@ -6,7 +6,7 @@
 
 <img src="public/icon-512.png" width="88" alt="Orca Bot Chat のアイコン">
 
-<img src="docs/images/answer.gif" width="320" alt="対応待ちの一覧から1件ずつ開いて選択肢を1回押し、2問に答えると一覧が減っていく">
+<img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/answer.gif" width="320" alt="対応待ちの一覧から1件ずつ開いて選択肢を1回押し、2問に答えると一覧が減っていく">
 
 どのボットとも、1つの画面で話せます。ボットが質問で止まっていたら、1回押すだけで答えられます。
 
@@ -24,8 +24,8 @@ Orca のボットは毎日使っていて、とても便利です。スマホか
 ## 画面
 
 <p>
-  <img src="docs/images/chats.gif" width="300" alt="チャットの会話を開いて短いメッセージを送ると、返事が届く">
-  <img src="docs/images/usage.gif" width="300" alt="28日間の利用金額の表から各社のカードへ動かし、「合計に入れる」を切り替えると合計が変わる">
+  <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/chats.gif" width="300" alt="チャットの会話を開いて短いメッセージを送ると、返事が届く">
+  <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/usage.gif" width="300" alt="28日間の利用金額の表から各社のカードへ動かし、「合計に入れる」を切り替えると合計が変わる">
 </p>
 
 ![iPad の左右分割表示: 左に複数のボットの質問の一覧、右に選んだ質問と返事のボタン](docs/images/needs-you-split-1270x760.png)

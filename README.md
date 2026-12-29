@@ -6,7 +6,7 @@ English | [Japanese](README.ja.md)
 
 <img src="public/icon-512.png" width="88" alt="Orca Bot Chat icon">
 
-<img src="docs/images/answer.gif" width="320" alt="Answering two questions from the Needs You list, one tap each, until the list shrinks">
+<img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/answer.gif" width="320" alt="Answering two questions from the Needs You list, one tap each, until the list shrinks">
 
 Talk to every bot in one place. When a bot is stuck on a question, answer it with one tap.
 
@@ -24,8 +24,8 @@ Unofficial. Not affiliated with or endorsed by the Orca team.
 ## Screens
 
 <p>
-  <img src="docs/images/chats.gif" width="300" alt="Opening a chat, sending a short message, and watching the reply arrive">
-  <img src="docs/images/usage.gif" width="300" alt="Scrolling from the 28-day spend table to the provider cards and toggling Include in total so the total changes">
+  <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/chats.gif" width="300" alt="Opening a chat, sending a short message, and watching the reply arrive">
+  <img src="https://raw.githubusercontent.com/mibuki-dev/orca-bot-chat/media/docs/images/usage.gif" width="300" alt="Scrolling from the 28-day spend table to the provider cards and toggling Include in total so the total changes">
 </p>
 
 ![iPad split view: questions from several bots on the left, the selected question and its reply buttons on the right](docs/images/needs-you-split-1270x760.png)

@@ -1,6 +1,6 @@
 {
   "name": "orca-bot-chat",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Orca Bot Chat: unofficial phone chat app for your Orca bots. Self-hosted, MIT.",
   "license": "MIT",
   "private": true,

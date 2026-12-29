@@ -28,6 +28,7 @@ await build({
   outfile: join(pluginDir, 'cli.mjs'),
   legalComments: 'eof',
   logLevel: 'warning',
+  minify: true,
   banner: {
     js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
   },
@@ -45,6 +46,7 @@ await build({
   outfile: join(pluginDir, 'worker.mjs'),
   legalComments: 'eof',
   logLevel: 'warning',
+  minify: true,
 });
 
 const panel = await build({
@@ -57,10 +59,20 @@ const panel = await build({
   target: 'es2022',
   legalComments: 'eof',
   logLevel: 'warning',
+  minify: true,
 });
 
 const template = readFileSync(join(pluginDir, 'src/panel.html'), 'utf8');
-const css = readFileSync(join(pluginDir, 'src/panel.css'), 'utf8');
+const css = (
+  await build({
+    absWorkingDir: root,
+    entryPoints: ['plugin/src/panel.css'],
+    bundle: false,
+    write: false,
+    minify: true,
+    logLevel: 'warning',
+  })
+).outputFiles[0].text;
 const script = panel.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
 const html = template
   .replace('/*__PANEL_CSS__*/', () => css)
