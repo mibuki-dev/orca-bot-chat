@@ -4,7 +4,7 @@ import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {useAnimatedLayout} from '@astryxdesign/core/hooks';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {LoaderCircle, Mic, Square} from 'lucide-react';
+import {FileText, LoaderCircle, Mic, Square} from 'lucide-react';
 import {useHistoryOverlay} from '../../components/patterns/historyOverlay';
 import {AnimatedIcon} from '../../components/icons/AnimatedIcon';
 import {ArrowLeftIcon} from '../../components/icons/animated/arrow-left';
@@ -58,6 +58,15 @@ type ThreadPaneProps = {
 
 // Ignore second taps right after opening so they do not hit reply choices by mistake.
 const IGNORE_TAPS_AFTER_OPEN_MS = 400;
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb >= 10 ? Math.round(kb) : Math.round(kb * 10) / 10} KB`;
+  const mb = kb / 1024;
+  return `${mb >= 10 ? Math.round(mb) : Math.round(mb * 10) / 10} MB`;
+}
 
 function composeMultiDecisionComment(
   decisions: readonly DecisionQuestion[],
@@ -251,6 +260,48 @@ export function ThreadPane({
     );
   };
 
+  const renderFiles = () => {
+    if (!item.files || item.files.length === 0) return null;
+    return (
+      <div className="bubble-files">
+        {item.files.map((file, index) => {
+          const key = `${file.name}-${index}`;
+          if (!file.url) {
+            return (
+              <div
+                key={key}
+                className="attachment-file-card attachment-file-card-disabled"
+                aria-disabled="true"
+                title={file.name}>
+                <FileText size={16} aria-hidden="true" className="attachment-file-icon" />
+                <span className="attachment-file-name">{file.name}</span>
+                <span className="attachment-file-meta">
+                  {file.missing ? t('attachmentMissing') : t('attachmentUnavailable')}
+                </span>
+              </div>
+            );
+          }
+          const sizeLabel = typeof file.size === 'number' ? formatFileSize(file.size) : '';
+          const isPdf = /\.pdf$/i.test(file.name);
+          return (
+            <a
+              key={key}
+              href={file.url}
+              className="attachment-file-card"
+              title={file.name}
+              {...(isPdf
+                ? {target: '_blank', rel: 'noopener noreferrer'}
+                : {download: file.name})}>
+              <FileText size={16} aria-hidden="true" className="attachment-file-icon" />
+              <span className="attachment-file-name">{file.name}</span>
+              {sizeLabel && <span className="attachment-file-meta tabular">{sizeLabel}</span>}
+            </a>
+          );
+        })}
+      </div>
+    );
+  };
+
   const renderMultiDecisions = () => (
     <div className="multi-decisions-box">
       {decisions.map((decision, dIndex) => (
@@ -361,6 +412,7 @@ export function ThreadPane({
                 <div className="bubble bubble-question">
                   {isMulti && <p className="bubble-summary">{renderInlineMarkdown(item.summary)}</p>}
                   {item.links.length > 0 && renderLinks(item.links, !isMulti)}
+                  {renderFiles()}
                   {!isMulti && (
                     <p className="question-main-text">{renderInlineMarkdown(item.question)}</p>
                   )}
@@ -400,6 +452,7 @@ export function ThreadPane({
                       ))}
                     </div>
                   )}
+                  {renderFiles()}
                   <div className="bubble-details">
                     <Collapsible
                       defaultIsOpen={false}

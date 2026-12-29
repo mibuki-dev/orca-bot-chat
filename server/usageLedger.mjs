@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -6,18 +7,20 @@ import { ompProviderName, runOmpCommand } from './ompCli.mjs';
 
 const LOOKBACK_DAYS = 28;
 const LEDGER_CACHE_VERSION = 2;
+const CLASSIFIER_VERSION = 4;
+const UNKNOWN_COMPANY_SUFFIX = ' (company unknown)';
+const OTHER_MODELS_PROVIDER = 'Other models';
+// Anthropic model IDs have a family and version digits (or version digits right after claude-).
+const CLAUDE_MODEL_PATTERN = /^claude-(?:\d|[a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*-\d)/;
 // Group per-window device spend into 10-second buckets and keep at most 8 days.
 const WINDOW_BUCKET_MS = 10_000;
 const WINDOW_LOOKBACK_MS = 8 * 86400_000;
 const UNCLASSIFIED_PROVIDER = 'Unclassified';
-const OTHER_MODELS_PROVIDER = 'Other models';
-// Anthropic model IDs have a family and version digits (or version digits right after claude-).
-const CLAUDE_MODEL_PATTERN = /^claude-(?:\d|[a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*-\d)/;
-const CLASSIFIER_TAG = 'pricing-v4';
 
 const RE_MSG_ID = /"id"\s*:\s*"(msg_[a-zA-Z0-9_-]+)"/;
 const RE_TIMESTAMP = /"timestamp"\s*:\s*"([^"]+)"/;
 const RE_MODEL = /"model"\s*:\s*"([^"]+)"/;
+const RE_REQUESTED_MODEL = /"requestedModel"\s*:\s*"([^"]+)"/;
 const RE_INPUT = /"input_tokens"\s*:\s*(\d+)/;
 const RE_CACHE_READ = /"cache_read_input_tokens"\s*:\s*(\d+)/;
 const RE_CACHE_WRITE = /"cache_creation_input_tokens"\s*:\s*(\d+)/;
@@ -137,6 +140,99 @@ export function localDateKeys(nowMs = Date.now(), count = LOOKBACK_DAYS, timeZon
   return keys;
 }
 
+const MODEL_NAME_CASING = {
+  deepseek: 'DeepSeek',
+  gpt: 'GPT',
+  openai: 'OpenAI',
+  llama: 'Llama',
+  qwen: 'Qwen',
+};
+
+function sanitizeModelCompanies(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out = {};
+  for (const [key, company] of Object.entries(value)) {
+    if (typeof key !== 'string' || !key.trim()) continue;
+    if (typeof company === 'string' && company.trim()) out[key.trim()] = company.trim();
+  }
+  return out;
+}
+
+function classificationTagFor(modelCompanies) {
+  const entries = Object.entries(modelCompanies).sort(([a], [b]) => a.localeCompare(b));
+  return createHash('sha256')
+    .update(JSON.stringify({version: CLASSIFIER_VERSION, modelCompanies: entries}))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function formatModelDisplayName(model) {
+  const parts = String(model || '').split(/[\/\-_]+/).filter(Boolean);
+  if (parts.length > 2 && /^\d{4}$/.test(parts[parts.length - 1])) parts.pop();
+  return parts
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (MODEL_NAME_CASING[lower]) return MODEL_NAME_CASING[lower];
+      if (/^v\d/i.test(part)) return part.toUpperCase();
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+}
+
+const unknownCompanyProviderCache = new Map();
+
+function unknownCompanyProvider(model) {
+  let provider = unknownCompanyProviderCache.get(model);
+  if (!provider) {
+    provider = `${formatModelDisplayName(model) || 'Unknown model'}${UNKNOWN_COMPANY_SUFFIX}`;
+    unknownCompanyProviderCache.set(model, provider);
+  }
+  return provider;
+}
+
+function requestedModelCompany(requestedModel, modelCompanies) {
+  if (typeof requestedModel !== 'string' || !requestedModel.trim()) return null;
+  const requested = requestedModel.trim();
+  if (modelCompanies && typeof modelCompanies === 'object' && !Array.isArray(modelCompanies)) {
+    const mapped = modelCompanies[requested];
+    if (typeof mapped === 'string' && mapped.trim()) return mapped.trim();
+  }
+  const slash = requested.indexOf('/');
+  if (slash > 0) {
+    const prefix = requested.slice(0, slash).trim().toLowerCase();
+    if (prefix === 'opendesign') return 'OpenDesign';
+    const mapped = ompProviderName(prefix);
+    if (mapped && mapped !== prefix) return mapped;
+  }
+  return null;
+}
+
+function discountedDeepSeekCost({inp, cr, cw, out}, multiplier = 0.5) {
+  return (multiplier * (inp * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2)) / 1e6;
+}
+
+function standardDeepSeekCost({inp, cr, cw, out}) {
+  const uncached = inp >= cr + cw && cr > 0 ? Math.max(0, inp - cr - cw) : inp;
+  return (uncached * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2) / 1e6;
+}
+
+function stripModelPrefix(model) {
+  let name = String(model || '');
+  const slash = name.lastIndexOf('/');
+  if (slash >= 0) name = name.slice(slash + 1);
+  const marker = 'anthropic.';
+  const at = name.toLowerCase().indexOf(marker);
+  if (at >= 0) name = name.slice(at + marker.length);
+  return name;
+}
+
+function ollamaCloudMultiplier(epochMs) {
+  const utc = new Date(epochMs);
+  const utcWeekday = utc.getUTCDay() >= 1 && utc.getUTCDay() <= 5;
+  const isPeak = utcWeekday && utc.getUTCHours() >= 12 && utc.getUTCHours() < 18;
+  return isPeak ? 1.0 : 0.5;
+}
+
 const CLAUDE_RATES = {
   fable52: {input: 8, cacheRead: 0.2, cacheWrite: 10, output: 40},
   fable51: {input: 10, cacheRead: 0.25, cacheWrite: 12.5, output: 50},
@@ -190,48 +286,56 @@ function claudeRateFor(model, promptTokens) {
   return CLAUDE_RATES.unknown;
 }
 
-function standardDeepSeekCost({inp, cr, cw, out}) {
-  const uncached = inp >= cr + cw && cr > 0 ? Math.max(0, inp - cr - cw) : inp;
-  return (uncached * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2) / 1e6;
+function priceForCompany(company, turn) {
+  switch (company) {
+    case 'OpenDesign':
+    case 'Oh My Pi Pass':
+    case 'OpenCode Go':
+    case 'Command Code':
+      return discountedDeepSeekCost(turn, 0.5);
+    case 'Ollama Cloud':
+      return discountedDeepSeekCost(turn, ollamaCloudMultiplier(turn.epochMs));
+    case 'OpenKodo':
+    default:
+      return standardDeepSeekCost(turn);
+  }
 }
 
-function stripModelPrefix(model) {
-  let name = String(model || '');
-  const slash = name.lastIndexOf('/');
-  if (slash >= 0) name = name.slice(slash + 1);
-  const marker = 'anthropic.';
-  const at = name.toLowerCase().indexOf(marker);
-  if (at >= 0) name = name.slice(at + marker.length);
-  return name;
-}
-
-export function classifyAndPriceTurn({ model, epochMs, inp, cr, cw, out }, timeZone = null) {
+export function classifyAndPriceTurn(
+  { model, requestedModel = null, epochMs, inp, cr, cw, out },
+  timeZone = null,
+  modelCompanies = null,
+) {
   const dateKey = dateKeyAt(epochMs, timeZone);
   const turn = {inp, cr, cw, out};
+  const requestedCompany = requestedModelCompany(requestedModel, modelCompanies);
   if (model.startsWith('opendesign')) {
-    const cost = (inp * 0.15 + cr * 0.003 + cw * 0.15 + out * 0.6) / 1e6;
-    return { provider: 'OpenDesign', costUsd: cost, dateKey };
+    return { provider: 'OpenDesign', costUsd: discountedDeepSeekCost(turn, 0.5), dateKey };
   }
   if (model === 'deepseek-v4.1-flash-1214') {
+    if (requestedCompany) {
+      return {
+        provider: requestedCompany,
+        costUsd: priceForCompany(requestedCompany, {epochMs, ...turn}),
+        dateKey,
+      };
+    }
     // The same model name is served by more than one company, so the record does not
     // tell which one served the turn. Price at the standard rate without time discounts.
-    return { provider: UNCLASSIFIED_PROVIDER, costUsd: standardDeepSeekCost(turn), dateKey };
+    return { provider: unknownCompanyProvider(model), costUsd: standardDeepSeekCost(turn), dateKey };
   }
   if (model === 'deepseek-v4.1-flash:1214') {
-    const utc = new Date(epochMs);
-    const utcWeekday = utc.getUTCDay() >= 1 && utc.getUTCDay() <= 5;
-    const isPeak = utcWeekday && utc.getUTCHours() >= 12 && utc.getUTCHours() < 18;
-    const mult = isPeak ? 1.0 : 0.5;
-    const cost = mult * ((inp * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2) / 1e6);
-    return { provider: 'Ollama Cloud', costUsd: cost, dateKey };
+    return {
+      provider: 'Ollama Cloud',
+      costUsd: discountedDeepSeekCost(turn, ollamaCloudMultiplier(epochMs)),
+      dateKey,
+    };
   }
   if (model === 'deepseek-v4.1-flash') {
-    const cost = 0.5 * ((inp * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2) / 1e6);
-    return { provider: 'OpenCode Go', costUsd: cost, dateKey };
+    return { provider: 'OpenCode Go', costUsd: discountedDeepSeekCost(turn, 0.5), dateKey };
   }
   if (model === 'deepseek/deepseek-v4.1-flash') {
-    const cost = 0.5 * ((inp * 0.3 + cr * 0.006 + cw * 0.3 + out * 1.2) / 1e6);
-    return { provider: 'Command Code', costUsd: cost, dateKey };
+    return { provider: 'Command Code', costUsd: discountedDeepSeekCost(turn, 0.5), dateKey };
   }
   const head = stripModelPrefix(model);
   const claudeHead = head.replace(/\./g, '-');
@@ -253,8 +357,8 @@ export function classifyAndPriceTurn({ model, epochMs, inp, cr, cw, out }, timeZ
   return { provider: OTHER_MODELS_PROVIDER, costUsd: standardDeepSeekCost(turn), dateKey };
 }
 
-function addTurnCost(days, turn, timeZone, sign) {
-  const priced = classifyAndPriceTurn(turn, timeZone);
+function addTurnCost(days, turn, timeZone, sign, modelCompanies = null) {
+  const priced = classifyAndPriceTurn(turn, timeZone, modelCompanies);
   if (!priced || priced.costUsd <= 0) return;
   const bucket = days[priced.dateKey] || (days[priced.dateKey] = {});
   const next = (bucket[priced.provider] || 0) + sign * priced.costUsd;
@@ -299,13 +403,22 @@ function parseClaudeUsageLine(buf, minEpochMs, internModel) {
   const cr = Number(RE_CACHE_READ.exec(line)?.[1] || 0);
   const cw = Number(RE_CACHE_WRITE.exec(line)?.[1] || 0);
   const idM = RE_MSG_ID.exec(line);
+  const requestedModelM = RE_REQUESTED_MODEL.exec(line);
   return {
     id: idM ? detachString(idM[1]) : null,
-    turn: { model: internModel(modelM[1]), epochMs, inp, cr, cw, out },
+    turn: {
+      model: internModel(modelM[1]),
+      requestedModel: requestedModelM ? internModel(requestedModelM[1]) : null,
+      epochMs,
+      inp,
+      cr,
+      cw,
+      out,
+    },
   };
 }
 
-async function scanSingleClaudeJsonl(filePath, minEpochMs, timeZone) {
+async function scanSingleClaudeJsonl(filePath, minEpochMs, timeZone, modelCompanies = null) {
   const internModel = createClaudeModelInterner();
   const byMsgId = new Map();
   const anonTurns = [];
@@ -321,7 +434,9 @@ async function scanSingleClaudeJsonl(filePath, minEpochMs, timeZone) {
     }
   });
   const days = {};
-  for (const turn of [...byMsgId.values(), ...anonTurns]) addTurnCost(days, turn, timeZone, 1);
+  for (const turn of [...byMsgId.values(), ...anonTurns]) {
+    addTurnCost(days, turn, timeZone, 1, modelCompanies);
+  }
   return { days, offset };
 }
 
@@ -329,7 +444,7 @@ async function scanSingleClaudeJsonl(filePath, minEpochMs, timeZone) {
 const CLAUDE_TAIL_CONTEXT_BYTES = 4 * 1024 * 1024;
 
 // Read only bytes added since the last offset and replace rewritten rows for the same msg id.
-async function scanClaudeTail(filePath, cached, minEpochMs, timeZone) {
+async function scanClaudeTail(filePath, cached, minEpochMs, timeZone, modelCompanies = null) {
   const internModel = createClaudeModelInterner();
   const offset = cached.offset;
   const contextById = new Map();
@@ -350,17 +465,17 @@ async function scanClaudeTail(filePath, cached, minEpochMs, timeZone) {
     const parsed = parseClaudeUsageLine(buf, minEpochMs, internModel);
     if (!parsed) return;
     if (!parsed.id) {
-      addTurnCost(days, parsed.turn, timeZone, 1);
+      addTurnCost(days, parsed.turn, timeZone, 1, modelCompanies);
       return;
     }
     const prev = contextById.get(parsed.id);
     if (!prev) {
       contextById.set(parsed.id, parsed.turn);
-      addTurnCost(days, parsed.turn, timeZone, 1);
+      addTurnCost(days, parsed.turn, timeZone, 1, modelCompanies);
     } else if (parsed.turn.out >= prev.out) {
-      addTurnCost(days, prev, timeZone, -1);
+      addTurnCost(days, prev, timeZone, -1, modelCompanies);
       contextById.set(parsed.id, parsed.turn);
-      addTurnCost(days, parsed.turn, timeZone, 1);
+      addTurnCost(days, parsed.turn, timeZone, 1, modelCompanies);
     }
   });
   return { days, offset: nextOffset };
@@ -621,7 +736,19 @@ async function loadOmpModelsFromCli({ homeDir }) {
   return JSON.parse(stdout);
 }
 
-function priceOmpTurn(turn, timeZone, modelCosts) {
+function ompCompanyFor(turn, modelCompanies) {
+  if (!modelCompanies || typeof modelCompanies !== 'object' || Array.isArray(modelCompanies)) {
+    return null;
+  }
+  for (const key of [turn.provider, turn.model]) {
+    if (typeof key !== 'string' || !key) continue;
+    const mapped = modelCompanies[key];
+    if (typeof mapped === 'string' && mapped.trim()) return mapped.trim();
+  }
+  return null;
+}
+
+function priceOmpTurn(turn, timeZone, modelCosts, modelCompanies = null) {
   const dateKey = dateKeyAt(turn.epochMs, timeZone);
   let costUsd = turn.recordedCost > 0 ? turn.recordedCost : null;
   if (costUsd === null && turn.provider) {
@@ -651,11 +778,21 @@ function priceOmpTurn(turn, timeZone, modelCosts) {
     }
   }
   if (costUsd === null || !(costUsd > 0)) return null;
-  const provider = ompProviderName(turn.provider) || UNCLASSIFIED_PROVIDER;
+  const provider =
+    ompCompanyFor(turn, modelCompanies) ||
+    ompProviderName(turn.provider) ||
+    UNCLASSIFIED_PROVIDER;
   return { provider, costUsd, dateKey, epochMs: turn.epochMs };
 }
 
-async function scanSingleOmpJsonl(filePath, minEpochMs, timeZone, modelCosts, bucketCutoffMs = 0) {
+async function scanSingleOmpJsonl(
+  filePath,
+  minEpochMs,
+  timeZone,
+  modelCosts,
+  bucketCutoffMs = 0,
+  modelCompanies = null,
+) {
   const byId = new Map();
   const anonTurns = [];
   const addTurn = (turn) => {
@@ -676,7 +813,7 @@ async function scanSingleOmpJsonl(filePath, minEpochMs, timeZone, modelCosts, bu
   const days = {};
   const buckets = {};
   for (const turn of [...byId.values(), ...anonTurns]) {
-    const priced = priceOmpTurn(turn, timeZone, modelCosts);
+    const priced = priceOmpTurn(turn, timeZone, modelCosts, modelCompanies);
     if (!priced) continue;
     if (!days[priced.dateKey]) days[priced.dateKey] = {};
     days[priced.dateKey][priced.provider] =
@@ -764,6 +901,7 @@ export function createUsageLedger({
   now = () => Date.now(),
   timeZone = null,
   loadOmpModels = loadOmpModelsFromCli,
+  usageConfigPath = null,
 } = {}) {
   const projectsRoot = join(homeDir, '.claude', 'projects');
   const ompRoot = join(homeDir, '.omp');
@@ -817,6 +955,16 @@ export function createUsageLedger({
     return cacheLoadPromise;
   }
 
+  async function loadModelCompanies() {
+    if (!usageConfigPath) return {};
+    try {
+      const raw = JSON.parse(await readFile(usageConfigPath, 'utf8'));
+      return sanitizeModelCompanies(raw?.modelCompanies);
+    } catch {
+      return {};
+    }
+  }
+
   async function persistCache() {
     try {
       await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 });
@@ -836,7 +984,8 @@ export function createUsageLedger({
     lastRefreshStartedAt = now();
     try {
       await loadCacheOnce();
-      const classifierTag = CLASSIFIER_TAG;
+      const modelCompanies = await loadModelCompanies();
+      const classifierTag = classificationTagFor(modelCompanies);
       const nowMs = now();
       const cutoffMs = nowMs - (LOOKBACK_DAYS + 2) * 86400_000;
       const bucketCutoffMs = nowMs - WINDOW_LOOKBACK_MS;
@@ -867,8 +1016,14 @@ export function createUsageLedger({
           f.size >= cachedOffset &&
           (typeof cached.ino !== 'number' || cached.ino === f.ino);
         const parsed = canTail
-          ? await scanClaudeTail(f.full, {...cached, offset: cachedOffset}, cutoffMs, timeZone)
-          : await scanSingleClaudeJsonl(f.full, cutoffMs, timeZone);
+          ? await scanClaudeTail(
+              f.full,
+              {...cached, offset: cachedOffset},
+              cutoffMs,
+              timeZone,
+              modelCompanies,
+            )
+          : await scanSingleClaudeJsonl(f.full, cutoffMs, timeZone, modelCompanies);
         fileIndex[f.rel] = {
           mtimeMs: f.mtimeMs,
           size: f.size,
@@ -906,6 +1061,7 @@ export function createUsageLedger({
           timeZone,
           scanModelCosts,
           bucketCutoffMs,
+          modelCompanies,
         );
         fileIndex[f.rel] = {
           mtimeMs: f.mtimeMs,

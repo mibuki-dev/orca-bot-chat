@@ -30,6 +30,8 @@
   --inbox-accent: #1d5bbf;
   --inbox-accent-soft: rgba(29, 91, 191, 0.1);
   --inbox-accent-fg: #ffffff;
+  --inbox-success: #1a7f4b;
+  --inbox-warning: #b45309;
   --inbox-owner-bg: #1c1c1a;
   --inbox-owner-fg: #ffffff;
   --usage-bar-track: #e3e3df;
@@ -68,6 +70,8 @@ body,
   --inbox-accent: #5b97ff;
   --inbox-accent-soft: rgba(91, 151, 255, 0.14);
   --inbox-accent-fg: #0e1726;
+  --inbox-success: #5fd08a;
+  --inbox-warning: #fbbf24;
   --inbox-owner-bg: #ecece8;
   --inbox-owner-fg: #141413;
   --usage-bar-track: #444442;
@@ -280,8 +284,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 44px;
-  padding: 0 16px;
+  min-height: 44px;
+  padding: 0 3px 0 16px;
   border-bottom: 1px solid var(--inbox-border);
 }
 
@@ -308,8 +312,21 @@ body {
 .top-bar-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin-right: -6px;
+  gap: 0;
+  margin-right: 0;
+}
+
+.top-bar-actions button[data-astryx-edge-comp] {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+
+.top-bar-actions button[data-astryx-edge-comp] svg {
+  width: 20px;
+  height: 20px;
 }
 
 .icon-wrap,
@@ -340,6 +357,11 @@ body {
 
 .bot-filter-bar .astryx-tab {
   font-size: 0.875rem;
+}
+
+.schedule-filter-bar .astryx-tab {
+  padding-left: 8.5px;
+  padding-right: 8.5px;
 }
 
 .tab-count {
@@ -1537,6 +1559,68 @@ body {
   display: block;
 }
 
+.bubble-files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.attachment-file-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--inbox-border-strong);
+  background-color: var(--inbox-surface);
+  color: var(--inbox-text-primary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 0.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.attachment-file-card:hover {
+  background-color: var(--inbox-accent-soft);
+}
+
+.attachment-file-card:focus-visible {
+  outline: 2px solid var(--inbox-accent);
+  outline-offset: 2px;
+}
+
+.attachment-file-card-disabled,
+.attachment-file-card-disabled:hover {
+  cursor: default;
+  background-color: var(--inbox-surface-subtle);
+  color: var(--inbox-text-secondary);
+}
+
+.attachment-file-icon {
+  flex: 0 0 auto;
+  color: var(--inbox-text-secondary);
+}
+
+.attachment-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-file-meta {
+  flex: 0 0 auto;
+  color: var(--inbox-text-secondary);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
 .multi-decisions-box {
   display: flex;
   flex-direction: column;
@@ -1645,7 +1729,7 @@ body {
 .app-footer-nav {
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
@@ -2180,6 +2264,24 @@ body {
 .chat-queued-send-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.chat-queued-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.chat-queued-actions .chat-queued-send-btn {
+  margin-left: 0;
+}
+
+.chat-pending-heading {
+  padding: 2px 6px 0;
+  font-size: max(10px, 0.6875rem);
+  line-height: 1.4;
+  color: var(--inbox-text-muted);
 }
 
 .orca-turn-prose {
@@ -2964,6 +3066,10 @@ body {
   white-space: nowrap;
 }
 
+.chat-stream > * {
+  flex-shrink: 0;
+}
+
 .orca-md-item-ref {
   font-weight: 500;
   color: var(--inbox-text-primary);
@@ -2992,7 +3098,7 @@ body {
   will-change: transform;
 }
 
-.sr-only-file-input {
+.visually-hidden {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -3496,6 +3602,402 @@ body {
   color: var(--inbox-text-primary);
 }
 
+.schedule-list-content {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 16px;
+}
+
+.schedule-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.schedule-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 16px 4px;
+}
+
+.schedule-section-title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--inbox-text-primary);
+}
+
+.schedule-row-running {
+  cursor: pointer;
+}
+
+.schedule-row-reservation:focus-visible,
+.schedule-row-task:focus-visible {
+  outline: 2px solid var(--inbox-accent);
+  outline-offset: -2px;
+}
+
+.schedule-finished-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.schedule-finished-toggle:hover {
+  color: var(--inbox-accent);
+}
+
+.schedule-finished-count {
+  font-size: max(11px, 0.75rem);
+  font-weight: 600;
+  color: var(--inbox-text-muted);
+}
+
+.schedule-finished-state {
+  padding: 12px 16px;
+  font-size: 0.8125rem;
+  color: var(--inbox-text-muted);
+}
+
+.schedule-row-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.schedule-row-line-top {
+  align-items: flex-start;
+}
+
+.schedule-row-title {
+  flex: 1;
+  width: 100%;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.schedule-row-title-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.schedule-row-meta {
+  gap: 8px;
+}
+
+.schedule-row-meta-start {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.schedule-row-meta-start .talk-project {
+  min-width: 0;
+}
+
+.schedule-row-ref {
+  flex-shrink: 0;
+}
+
+.schedule-row-time {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.schedule-row-next {
+  margin-right: 5px;
+  font-size: max(10px, 0.6875rem);
+  font-weight: 600;
+  color: var(--inbox-accent);
+}
+
+.task-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.task-status-glyph {
+  display: block;
+  transform-origin: center;
+}
+
+.task-status-running {
+  color: var(--inbox-accent);
+}
+
+.task-status-queued {
+  color: var(--inbox-text-muted);
+}
+
+.task-status-paused {
+  color: var(--inbox-warning);
+}
+
+.task-status-done {
+  color: var(--inbox-success);
+}
+
+.task-status-failed {
+  color: var(--usage-bar-critical);
+}
+
+.task-status-glyph-spin {
+  animation: task-status-spin 1s linear infinite;
+}
+
+@keyframes task-status-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.schedule-detail {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--inbox-bg);
+}
+
+.schedule-detail-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--inbox-border);
+  background-color: var(--inbox-surface);
+  font-size: max(11px, 0.75rem);
+  line-height: 1.35;
+  color: var(--inbox-text-secondary);
+}
+
+.schedule-detail-time {
+  font-weight: 600;
+  color: var(--inbox-text-primary);
+}
+
+.schedule-detail-time-label {
+  margin-right: 5px;
+  font-size: max(11px, 0.75rem);
+  font-weight: 600;
+  color: var(--inbox-text-muted);
+}
+
+.schedule-actions {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--inbox-border);
+  background-color: var(--inbox-surface);
+}
+
+.schedule-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.schedule-field {
+  height: 32px;
+  min-width: 0;
+  padding: 0 9px;
+  border: 1px solid var(--inbox-border-strong);
+  border-radius: 8px;
+  background-color: var(--inbox-surface);
+  color: var(--inbox-text-primary);
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.3;
+}
+
+.schedule-field:focus {
+  outline: 2px solid var(--inbox-accent);
+  outline-offset: -1px;
+}
+
+.theme-root[data-color-mode='dark'] .schedule-field {
+  color-scheme: dark;
+}
+
+.schedule-time-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 230px;
+  min-width: 0;
+  max-width: 340px;
+}
+
+.schedule-time-field {
+  flex: 1;
+  width: auto;
+  min-width: 130px;
+}
+
+.schedule-memo-input {
+  flex: 1;
+  min-width: 120px;
+}
+
+.schedule-action-error {
+  margin: 0;
+}
+
+.schedule-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.schedule-prompt {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--inbox-text-primary);
+}
+
+.schedule-task-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  width: 100%;
+}
+
+.schedule-task-body {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+
+.schedule-task-body > button,
+.schedule-task-body > .schedule-pr-link {
+  align-self: flex-start;
+}
+
+.schedule-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedule-detail-section-title {
+  margin: 0;
+  font-size: max(11px, 0.75rem);
+  font-weight: 600;
+  color: var(--inbox-text-muted);
+}
+
+.schedule-report {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--inbox-text-primary);
+}
+
+.schedule-disclosure {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--inbox-text-secondary);
+  font: inherit;
+  font-size: max(11px, 0.75rem);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.schedule-disclosure:hover {
+  color: var(--inbox-text-primary);
+}
+
+.schedule-task-prompt {
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--inbox-border);
+  border-radius: 8px;
+  background-color: var(--inbox-surface);
+  font-size: 0.8125rem;
+}
+
+.schedule-pr-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--inbox-border-strong);
+  border-radius: 8px;
+  color: var(--inbox-accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.schedule-pr-link:hover {
+  background-color: var(--inbox-accent-soft);
+}
+
+.schedule-pr-link:focus-visible,
+.schedule-disclosure:focus-visible,
+.schedule-finished-toggle:focus-visible {
+  outline: 2px solid var(--inbox-accent);
+  outline-offset: 2px;
+}
+
+.schedule-detail-loading {
+  padding: 8px 0;
+  color: var(--inbox-text-secondary);
+  font-size: 0.8125rem;
+}
+
+.schedule-detail-error {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.schedule-detail-error-body {
+  margin: 0;
+  color: var(--inbox-text-secondary);
+  font-size: 0.8125rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .talk-row,
   .back-pill-btn,
@@ -3515,7 +4017,8 @@ body {
     transform: none;
   }
   .icon-spin,
-  .live-activity-bar {
+  .live-activity-bar,
+  .task-status-glyph-spin {
     animation: none;
   }
 }

@@ -1,9 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { basename, extname, join, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import nacl from 'tweetnacl';
 import WebSocket from 'ws';
+import {
+  appendOwnerMemo,
+  buildFinishedSchedule,
+  buildRunTaskDetail,
+  finalizeSchedule,
+  findWorktreeAgentDetail,
+  normalizeHostSchedule,
+  scheduleFinishedCutoff,
+} from './schedule.mjs';
 
 const IMAGE_ATTACHMENT_EXTS = new Set([
   '.png',
@@ -30,6 +39,10 @@ const ATTACHMENT_CHUNK_BYTES = 262_144;
 const MAX_SINGLE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const BOTS_ITEM_COMMENT_ATTACHMENTS_CAPABILITY = 'bots.item-comment-attachments.v1';
 const BOTS_ITEM_ATTACHMENT_STAGING_CAPABILITY = 'bots.item-attachment-staging.v1';
+const ORCA_ATTACHMENTS_DIR_NAME = 'agent-session-attachments';
+const ATTACHMENT_UPLOAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ATTACHMENT_MENTION_SOURCE = String.raw`@(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s]+))`;
+const REMOTE_ATTACHMENT_READ_CHUNK_BYTES = 128 * 1024;
 
 function formatOrcaPathMention(filePath) {
   const p = String(filePath);
@@ -45,6 +58,213 @@ function appendOrcaPathMentions(text, paths) {
   if (!lines) return text;
   const trimmed = String(text || '').trimEnd();
   return trimmed ? `${trimmed}\n${lines}` : lines;
+}
+
+export function defaultItemAttachmentsRoot() {
+  const home = homedir();
+  if (process.platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'orca', ORCA_ATTACHMENTS_DIR_NAME);
+  }
+  if (process.platform === 'win32') {
+    return join(
+      process.env.APPDATA || join(home, 'AppData', 'Roaming'),
+      'orca',
+      ORCA_ATTACHMENTS_DIR_NAME,
+    );
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'orca', ORCA_ATTACHMENTS_DIR_NAME);
+}
+
+function splitAttachmentPath(filePath) {
+  return String(filePath).split(/[\\/]+/);
+}
+
+function attachmentNameFromPath(filePath) {
+  const parts = splitAttachmentPath(filePath).filter(Boolean);
+  const leaf = parts[parts.length - 1];
+  return leaf && leaf !== '.' && leaf !== '..' ? leaf : 'attachment';
+}
+
+function isAttachmentStorePath(filePath) {
+  return (
+    typeof filePath === 'string' &&
+    filePath.length > 0 &&
+    !filePath.includes('\0') &&
+    splitAttachmentPath(filePath).includes(ORCA_ATTACHMENTS_DIR_NAME)
+  );
+}
+
+export function isSafeRemoteItemAttachmentPath(filePath) {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\0')) return false;
+  if (!/^(?:\/|[A-Za-z]:[\\/])/.test(filePath)) return false;
+  const parts = splitAttachmentPath(filePath);
+  if (parts.includes('..')) return false;
+  const store = parts.lastIndexOf(ORCA_ATTACHMENTS_DIR_NAME);
+  if (store < 1) return false;
+  if (parts.length !== store + 3) return false;
+  if (parts[store - 1] !== 'orca') return false;
+  if (!ATTACHMENT_UPLOAD_ID_RE.test(parts[store + 1] || '')) return false;
+  const name = parts[store + 2];
+  return Boolean(name) && name !== '.upload.part';
+}
+
+function mentionPathFromMatch(doubleQuoted, singleQuoted, bare) {
+  if (doubleQuoted !== undefined) return doubleQuoted.replace(/\\(["\\])/g, '$1');
+  if (singleQuoted !== undefined) return singleQuoted;
+  return bare;
+}
+
+function bareLineAttachmentPath(line) {
+  const trimmed = String(line).trim();
+  if (!trimmed.startsWith('@') || trimmed.startsWith('@"') || trimmed.startsWith("@'")) {
+    return null;
+  }
+  const candidate = trimmed.slice(1).trim();
+  if (!candidate || !/\s/.test(candidate) || candidate.includes(' @')) return null;
+  return isAttachmentStorePath(candidate) ? candidate : null;
+}
+
+function isWithinDirectory(parent, child) {
+  return child === parent || child.startsWith(`${parent}${sep}`);
+}
+
+export function resolveLocalItemAttachment(filePath, rootDir) {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\0')) return null;
+  if (!isAbsolute(filePath)) return null;
+  if (splitAttachmentPath(filePath).includes('..')) return null;
+  const rootLex = resolve(String(rootDir));
+  let rootReal = rootLex;
+  try {
+    rootReal = realpathSync(rootLex);
+  } catch {}
+  const candidate = resolve(filePath);
+  if (!isWithinDirectory(rootLex, candidate) && !isWithinDirectory(rootReal, candidate)) {
+    return null;
+  }
+  const name = attachmentNameFromPath(filePath);
+  try {
+    lstatSync(candidate);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') {
+      let ancestor = dirname(candidate);
+      while (ancestor !== dirname(ancestor) && !existsSync(ancestor)) {
+        ancestor = dirname(ancestor);
+      }
+      try {
+        if (!isWithinDirectory(rootReal, realpathSync(ancestor))) return null;
+      } catch {
+        return null;
+      }
+      return {missing: true, name};
+    }
+    return null;
+  }
+  let real;
+  try {
+    real = realpathSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!isWithinDirectory(rootReal, real)) return null;
+  try {
+    const stats = statSync(real);
+    if (!stats.isFile()) return null;
+    return {path: real, size: stats.size, name};
+  } catch {
+    return null;
+  }
+}
+
+export function stripAttachmentMentions(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('@')) return rawText;
+  let stripped = false;
+  const kept = [];
+  for (const line of rawText.split('\n')) {
+    if (bareLineAttachmentPath(line)) {
+      stripped = true;
+      continue;
+    }
+    let touched = false;
+    let rewritten = line.replace(
+      new RegExp(ATTACHMENT_MENTION_SOURCE, 'g'),
+      (full, doubleQuoted, singleQuoted, bare) => {
+        const filePath = mentionPathFromMatch(doubleQuoted, singleQuoted, bare);
+        if (!isAttachmentStorePath(filePath)) return full;
+        touched = true;
+        return '';
+      },
+    );
+    if (rewritten.includes(ORCA_ATTACHMENTS_DIR_NAME)) {
+      const storeIndex = line.indexOf(ORCA_ATTACHMENTS_DIR_NAME);
+      const atIndex = storeIndex >= 0 ? line.lastIndexOf('@', storeIndex) : -1;
+      if (atIndex >= 0 && /^(?:\/|[A-Za-z]:[\\/])/.test(line.slice(atIndex + 1))) {
+        rewritten = line.slice(0, atIndex).trimEnd();
+        touched = true;
+      }
+    }
+    if (!touched) {
+      kept.push(line);
+      continue;
+    }
+    stripped = true;
+    const compact = rewritten.replace(/[ \t]{2,}/g, ' ').trimEnd();
+    if (compact.trim() !== '') kept.push(compact);
+  }
+  if (!stripped) return rawText;
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function extractItemAttachmentRefs(raw) {
+  const refs = [];
+  const seen = new Set();
+  for (const {field, text} of collectItemTextEntries(raw)) {
+    if (field === 'questionGist') continue;
+    for (const line of text.split('\n')) {
+      const bareLinePath = bareLineAttachmentPath(line);
+      const filePaths = bareLinePath
+        ? [bareLinePath]
+        : [...line.matchAll(new RegExp(ATTACHMENT_MENTION_SOURCE, 'g'))].map((match) =>
+            mentionPathFromMatch(match[1], match[2], match[3]),
+          );
+      for (const filePath of filePaths) {
+        if (!isAttachmentStorePath(filePath)) continue;
+        const trimmed = filePath.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        refs.push({path: trimmed, name: attachmentNameFromPath(trimmed)});
+      }
+    }
+  }
+  return refs;
+}
+
+async function inspectRemoteItemAttachment(call, filePath) {
+  if (!isSafeRemoteItemAttachmentPath(filePath)) return null;
+  try {
+    const resp = await call('agentSessionAttachment.readTextChunk', {
+      path: filePath,
+      offset: 0,
+      length: 1,
+    });
+    if (!resp?.ok) {
+      const message = String(resp?.error?.message || resp?.error || '');
+      const code = String(resp?.error?.code || '');
+      if (/ENOENT|no such file|not found|not_found/i.test(`${code} ${message}`)) {
+        return {missing: true};
+      }
+      if (/not a committed|committed chat attachment|outside|invalid path/i.test(message)) {
+        return null;
+      }
+      return {unavailable: true};
+    }
+    const size = Number(resp.result?.size);
+    if (typeof resp.result?.contentBase64 !== 'string' || !Number.isFinite(size) || size < 0) {
+      return {unavailable: true};
+    }
+    return {size};
+  } catch {
+    return {unavailable: true};
+  }
 }
 
 function normalizeUploadFileName(rawName, rawMimeType) {
@@ -68,7 +288,7 @@ function normalizeUploadFileName(rawName, rawMimeType) {
 
 const QUEUED_MESSAGES_RUNTIME_CAPABILITY = 'agent-session.queued-messages.v2';
 
-const SESSION_CAPABILITIES = [
+export const SESSION_CAPABILITIES = [
   'agent-session.structured.v1',
   'agent-session.structured.claude.v1',
   'agent-session.structured.registered-agents.v1',
@@ -278,32 +498,40 @@ export function extractMarkdownLinks(text) {
   return found;
 }
 
-function collectItemLinkTexts(raw) {
+function collectItemTextEntries(raw) {
   const question = raw?.question ?? null;
   const decisions = Array.isArray(question?.decisions) ? question.decisions : [];
-  const commentTexts = [];
+  const entries = [];
+  const pushText = (field, value) => {
+    if (typeof value === 'string' && value.trim()) entries.push({field, text: value});
+  };
+  pushText('questionText', question?.text);
+  pushText('questionGist', question?.gist);
+  pushText('description', raw?.description);
+  pushText(
+    'waitingAsk',
+    typeof raw?.waitingAsk === 'string' ? raw.waitingAsk : raw?.waitingAsk?.text,
+  );
+  pushText('waitText', raw?.wait?.text);
+  pushText('closeNote', raw?.closeNote);
   const pushComment = (comment) => {
     if (typeof comment === 'string') {
-      commentTexts.push(comment);
+      pushText('comment', comment);
     } else if (comment && typeof comment === 'object') {
-      if (typeof comment.text === 'string') commentTexts.push(comment.text);
-      if (typeof comment.body === 'string') commentTexts.push(comment.body);
+      pushText('comment', comment.text);
+      pushText('comment', comment.body);
     }
   };
   pushComment(raw?.comment);
   if (Array.isArray(raw?.comments)) {
     for (const comment of raw.comments) pushComment(comment);
   }
-  return [
-    question?.text,
-    question?.gist,
-    raw?.description,
-    typeof raw?.waitingAsk === 'string' ? raw.waitingAsk : raw?.waitingAsk?.text,
-    raw?.wait?.text,
-    raw?.closeNote,
-    ...commentTexts,
-    ...decisions.map((decision) => decision?.question),
-  ].filter((text) => typeof text === 'string' && text.trim());
+  for (const decision of decisions) pushText('decisionQuestion', decision?.question);
+  return entries;
+}
+
+function collectItemLinkTexts(raw) {
+  return collectItemTextEntries(raw).map((entry) => entry.text);
 }
 
 export function extractItemLinks(raw) {
@@ -400,6 +628,9 @@ export class OrcaPairedRpcClient {
     this.connectTimeoutMs = options.connectTimeoutMs ?? (this.isLocal ? 5000 : 2500);
     this.botsRootDir = this.isLocal
       ? (options.botsRootDir ?? join(homedir(), '.orca', 'bots'))
+      : null;
+    this.attachmentsRootDir = this.isLocal
+      ? (options.attachmentsRootDir ?? defaultItemAttachmentsRoot())
       : null;
     this.recentlyOpenedTabs = new Map();
   }
@@ -531,6 +762,7 @@ export class OrcaPairedRpcClient {
       const items = [];
       const failedBots = [];
       const imagePathsByUid = new Map();
+      const filePathsByUid = new Map();
       const avatarPathsByBot = new Map();
       const remoteAvatarBots = new Map();
 
@@ -560,7 +792,7 @@ export class OrcaPairedRpcClient {
             const q = raw.question ?? null;
             const decisions = Array.isArray(q?.decisions)
               ? q.decisions.map((d) => ({
-                  question: d.question,
+                  question: stripAttachmentMentions(d.question),
                   options: (d.replies ?? []).map((r) => splitOptionLabel(r.label, r.detail)),
                 }))
               : [];
@@ -571,7 +803,10 @@ export class OrcaPairedRpcClient {
                   ? `${decisions[0].question} · +${decisions.length - 1} more`
                   : q?.gist || raw.title;
 
-            const { summary, fullContext } = cleanContextBody(q?.text || raw.description || '');
+            const { summary, fullContext } = cleanContextBody(
+              stripAttachmentMentions(q?.text || raw.description || ''),
+            );
+            const strippedGist = stripAttachmentMentions(String(q?.gist ?? ''));
             const extractedLinks = extractItemLinks(raw);
             for (const l of raw.links ?? []) {
               if (l.kind === 'url' && typeof l.ref === 'string' && !extractedLinks.some((e) => e.url === l.ref)) {
@@ -593,6 +828,44 @@ export class OrcaPairedRpcClient {
               );
             }
 
+            const attachmentRefs = extractItemAttachmentRefs(raw);
+            const resolvedAttachments = await Promise.all(
+              attachmentRefs.map((ref) =>
+                this.isLocal
+                  ? Promise.resolve(resolveLocalItemAttachment(ref.path, this.attachmentsRootDir))
+                  : inspectRemoteItemAttachment(call, ref.path),
+              ),
+            );
+            const itemFiles = [];
+            const itemFileEntries = [];
+            for (let refIndex = 0; refIndex < attachmentRefs.length; refIndex += 1) {
+              const ref = attachmentRefs[refIndex];
+              const resolved = resolvedAttachments[refIndex];
+              if (!resolved) continue;
+              if (resolved.missing) {
+                itemFiles.push({name: ref.name, missing: true});
+                itemFileEntries.push(null);
+                continue;
+              }
+              if (resolved.unavailable) {
+                itemFiles.push({name: ref.name, unavailable: true});
+                itemFileEntries.push(null);
+                continue;
+              }
+              const fileIndex = itemFiles.length;
+              itemFiles.push({
+                name: ref.name,
+                size: resolved.size,
+                url: `./api/items/${encodeURIComponent(raw.uid)}/files/${fileIndex}`,
+              });
+              itemFileEntries.push(
+                this.isLocal
+                  ? {path: resolved.path, name: ref.name}
+                  : {hostId: this.hostId, path: ref.path, name: ref.name},
+              );
+            }
+            if (itemFiles.length > 0) filePathsByUid.set(raw.uid, itemFileEntries);
+
             const age = formatRelativeAge(raw.lastActivityAt || raw.updatedAt || nowMs, nowMs);
             const othersEvNum = parseEventNumber(raw.othersLastEventId || raw.lastEventId);
             const snoozedUntilRaw = Number(raw.snoozedUntil);
@@ -613,9 +886,9 @@ export class OrcaPairedRpcClient {
               questionId: q?.eventId ?? '',
               othersEventNum: othersEvNum,
               snoozedUntil,
-              question: mainQuestion,
+              question: stripAttachmentMentions(mainQuestion),
               decisions,
-              summary: q?.gist && q.gist.length > 12 ? q.gist : summary,
+              summary: strippedGist && strippedGist.length > 12 ? strippedGist : summary,
               fullContext,
               options: decisions[0]?.options ?? [],
               links: extractedLinks,
@@ -623,6 +896,7 @@ export class OrcaPairedRpcClient {
                 name: img.name || `Attached image ${idx + 1}`,
                 url: `./api/items/${encodeURIComponent(raw.uid)}/images/${idx}`,
               })),
+              ...(itemFiles.length > 0 ? {files: itemFiles} : {}),
               updatedAtMinutesAgo: age.minutes,
               updatedLabel: age.label,
               unread: computeItemUnread(raw, bot),
@@ -649,9 +923,223 @@ export class OrcaPairedRpcClient {
         failedBots,
         offlineHosts: [],
         imagePathsByUid,
+        filePathsByUid,
         avatarPathsByBot,
         remoteAvatarBots,
       };
+    });
+  }
+
+  async fetchScheduleHostData() {
+    return this.withSession(async (call) => {
+      const [automationsResp, worktreesResp, botsResp, reposResp] = await Promise.all([
+        call('automation.list', {}),
+        call('worktree.ps', {}).catch(() => null),
+        call('bots.list', {}).catch(() => null),
+        call('repo.list', {}).catch(() => null),
+      ]);
+      if (!automationsResp?.ok) {
+        throw new Error(automationsResp?.error?.message || 'Could not load the schedule');
+      }
+      const bots =
+        botsResp?.ok && Array.isArray(botsResp.result?.bots) ? botsResp.result.bots : [];
+      const botProfiles = {};
+      const avatarPathsByBot = new Map();
+      const remoteAvatarBots = new Map();
+      for (const bot of bots) {
+        if (typeof bot?.name !== 'string' || !bot.name) continue;
+        botProfiles[bot.name] = this.buildBotProfile(bot, avatarPathsByBot, remoteAvatarBots);
+      }
+      return {
+        automations: Array.isArray(automationsResp.result?.automations)
+          ? automationsResp.result.automations
+          : [],
+        worktrees:
+          worktreesResp?.ok && Array.isArray(worktreesResp.result?.worktrees)
+            ? worktreesResp.result.worktrees
+            : [],
+        bots,
+        repos: reposResp?.ok && Array.isArray(reposResp.result?.repos) ? reposResp.result.repos : [],
+        botProfiles,
+        avatarPathsByBot,
+        remoteAvatarBots,
+      };
+    });
+  }
+
+  async fetchScheduleFinishedHostData({now = Date.now()} = {}) {
+    return this.withSession(async (call) => {
+      const [automationsResp, worktreesResp, botsResp, reposResp] = await Promise.all([
+        call('automation.list', {}),
+        call('worktree.ps', {}).catch(() => null),
+        call('bots.list', {}).catch(() => null),
+        call('repo.list', {}).catch(() => null),
+      ]);
+      if (!automationsResp?.ok) {
+        throw new Error(automationsResp?.error?.message || 'Could not load the schedule');
+      }
+      const cutoff = scheduleFinishedCutoff(now);
+      const runs = [];
+      let cursor = null;
+      for (let pageIndex = 0; pageIndex < 40; pageIndex += 1) {
+        const params = {limit: 25, ...(cursor ? {cursor} : {})};
+        const runsResp = await call('automation.runs', params).catch(() => null);
+        if (!runsResp?.ok) break;
+        const result = runsResp.result ?? runsResp;
+        const pageRuns = Array.isArray(result?.runs)
+          ? result.runs
+          : Array.isArray(result)
+            ? result
+            : [];
+        runs.push(...pageRuns);
+        const nextCursor = result?.nextCursor ?? result?.cursor ?? null;
+        if (
+          pageRuns.some((run) => {
+            const at =
+              typeof run?.createdAt === 'number'
+                ? run.createdAt
+                : typeof run?.startedAt === 'number'
+                  ? run.startedAt
+                  : typeof run?.dispatchedAt === 'number'
+                    ? run.dispatchedAt
+                    : null;
+            return at !== null && at < cutoff;
+          })
+        ) {
+          break;
+        }
+        if (typeof nextCursor !== 'string' || !nextCursor) break;
+        cursor = nextCursor;
+      }
+      const bots =
+        botsResp?.ok && Array.isArray(botsResp.result?.bots) ? botsResp.result.bots : [];
+      return {
+        automations: Array.isArray(automationsResp.result?.automations)
+          ? automationsResp.result.automations
+          : [],
+        worktrees:
+          worktreesResp?.ok && Array.isArray(worktreesResp.result?.worktrees)
+            ? worktreesResp.result.worktrees
+            : [],
+        bots,
+        repos: reposResp?.ok && Array.isArray(reposResp.result?.repos) ? reposResp.result.repos : [],
+        runs,
+        now,
+      };
+    });
+  }
+
+  async fetchScheduleItemDetail({id}) {
+    if (typeof id !== 'string' || !id.trim()) return null;
+    if (id.startsWith('run:')) {
+      const rest = id.slice(4);
+      const splitAt = rest.lastIndexOf(':');
+      if (splitAt <= 0 || splitAt === rest.length - 1) return null;
+      const automationId = rest.slice(0, splitAt);
+      const runId = rest.slice(splitAt + 1);
+      return this.withSession(async (call) => {
+        const [runResp, showResp, worktreesResp, botsResp, reposResp] = await Promise.all([
+          call('automation.runs', {automationId, runId}),
+          call('automation.show', {id: automationId}).catch(() => null),
+          call('worktree.ps', {}).catch(() => null),
+          call('bots.list', {}).catch(() => null),
+          call('repo.list', {}).catch(() => null),
+        ]);
+        if (!runResp?.ok) return null;
+        const run = runResp.result?.run ?? runResp.result;
+        if (!run || typeof run !== 'object') return null;
+        const automation = showResp?.ok
+          ? (showResp.result?.automation ?? showResp.result ?? null)
+          : null;
+        const worktrees =
+          worktreesResp?.ok && Array.isArray(worktreesResp.result?.worktrees)
+            ? worktreesResp.result.worktrees
+            : [];
+        const bots =
+          botsResp?.ok && Array.isArray(botsResp.result?.bots) ? botsResp.result.bots : [];
+        const repos =
+          reposResp?.ok && Array.isArray(reposResp.result?.repos) ? reposResp.result.repos : [];
+        return buildRunTaskDetail({
+          id,
+          automationId,
+          run,
+          automation,
+          bots,
+          worktrees,
+          repos,
+          hostId: this.hostId,
+          hostName: this.hostName,
+        });
+      });
+    }
+    return this.withSession(async (call) => {
+      const [worktreesResp, botsResp] = await Promise.all([
+        call('worktree.ps', {}),
+        call('bots.list', {}).catch(() => null),
+      ]);
+      if (!worktreesResp?.ok) return null;
+      const worktrees = Array.isArray(worktreesResp.result?.worktrees)
+        ? worktreesResp.result.worktrees
+        : [];
+      const bots =
+        botsResp?.ok && Array.isArray(botsResp.result?.bots) ? botsResp.result.bots : [];
+      return findWorktreeAgentDetail({
+        id,
+        hostId: this.hostId,
+        hostName: this.hostName,
+        worktrees,
+        bots,
+      });
+    });
+  }
+
+  async loadAutomationMutationState(call, id) {
+    const shown = await call('automation.show', { id });
+    if (!shown?.ok) throw new Error(shown?.error?.message || 'Automation not found');
+    return {
+      automation: shown.result?.automation ?? {},
+      owner: shown.result?.owner ?? null,
+    };
+  }
+
+  async updateScheduleAutomation({ id, dueAt, enabled, memo }) {
+    return this.withSession(async (call) => {
+      const { automation, owner } = await this.loadAutomationMutationState(call, id);
+      const updates = {};
+      if (dueAt !== undefined) updates.once = { by: dueAt };
+      if (enabled !== undefined) updates.enabled = enabled;
+      if (memo !== undefined) updates.prompt = appendOwnerMemo(automation.prompt, memo);
+      const resp = await call('automation.update', {
+        id,
+        ...(owner ? { expectedOwner: owner } : {}),
+        updates,
+      });
+      if (!resp?.ok) throw new Error(resp?.error?.message || 'Could not update the schedule');
+      return resp.result ?? {};
+    });
+  }
+
+  async runScheduleAutomation({ id }) {
+    return this.withSession(async (call) => {
+      const { owner } = await this.loadAutomationMutationState(call, id);
+      const resp = await call('automation.runNow', {
+        id,
+        ...(owner ? { expectedOwner: owner } : {}),
+      });
+      if (!resp?.ok) throw new Error(resp?.error?.message || 'Could not run the schedule now');
+      return resp.result ?? {};
+    });
+  }
+
+  async removeScheduleAutomation({ id }) {
+    return this.withSession(async (call) => {
+      const { owner } = await this.loadAutomationMutationState(call, id);
+      const resp = await call('automation.delete', {
+        id,
+        ...(owner ? { expectedOwner: owner } : {}),
+      });
+      if (!resp?.ok) throw new Error(resp?.error?.message || 'Could not remove the schedule');
+      return resp.result ?? {};
     });
   }
 
@@ -672,6 +1160,36 @@ export class OrcaPairedRpcClient {
         throw new Error(resp?.error?.message || 'Could not load the image');
       }
       return { data: Buffer.from(resp.result.content, 'base64'), type: resp.result.mimeType };
+    });
+  }
+
+  async readItemFile({ path }) {
+    return this.withSession(async (call) => {
+      await this.enableSessionCaps(call);
+      const chunks = [];
+      let offset = 0;
+      let size = null;
+      for (let guard = 0; guard < 1024; guard += 1) {
+        const resp = await call('agentSessionAttachment.readTextChunk', {
+          path,
+          offset,
+          length: REMOTE_ATTACHMENT_READ_CHUNK_BYTES,
+        });
+        if (!resp?.ok || typeof resp.result?.contentBase64 !== 'string') {
+          throw new Error(resp?.error?.message || 'Could not load the attachment');
+        }
+        const chunk = Buffer.from(resp.result.contentBase64, 'base64');
+        if (Number.isFinite(Number(resp.result.size))) size = Number(resp.result.size);
+        if (chunk.length > 0) chunks.push(chunk);
+        offset += chunk.length;
+        if (resp.result.eof === true || chunk.length === 0) break;
+        if (size !== null && offset >= size) break;
+      }
+      const data = Buffer.concat(chunks);
+      if (size !== null && data.length !== size) {
+        throw new Error('Attachment changed');
+      }
+      return {data};
     });
   }
 
@@ -986,10 +1504,101 @@ export class OrcaPairedRpcClient {
     });
   }
 
-  async fetchChatThread({ sessionId, limit = 100 }) {
+  async fetchChatThread({ sessionId, limit = 100, before } = {}) {
     return this.withSession(async (call) => {
       await this.enableSessionCaps(call);
       const safeLimit = Math.min(100, Math.max(20, Number(limit) || 100));
+      const countConversational = (arr) =>
+        arr.filter(
+          (it) =>
+            it?.body?.kind === 'message' &&
+            (it.body.role === 'user' || it.body.role === 'assistant'),
+        ).length;
+      const collectSubmissions = (pageFrames) => {
+        const submissions = [];
+        const seenSubmissionIds = new Set();
+        for (const pageFrame of pageFrames) {
+          for (const sub of Array.isArray(pageFrame?.submissions) ? pageFrame.submissions : []) {
+            const clientMessageId =
+              typeof sub?.clientMessageId === 'string' ? sub.clientMessageId : '';
+            if (!clientMessageId || seenSubmissionIds.has(clientMessageId)) continue;
+            seenSubmissionIds.add(clientMessageId);
+            submissions.push({
+              clientMessageId,
+              dispatchState: typeof sub?.dispatchState === 'string' ? sub.dispatchState : '',
+              providerItemId:
+                typeof sub?.providerItemId === 'string' && sub.providerItemId
+                  ? sub.providerItemId
+                  : null,
+              ...(typeof sub?.queuedMessageId === 'string' && sub.queuedMessageId
+                ? {queuedMessageId: sub.queuedMessageId}
+                : {}),
+              ...(typeof sub?.reason === 'string' && sub.reason ? {reason: sub.reason} : {}),
+            });
+          }
+        }
+        return submissions;
+      };
+      const mergePages = (lists) => {
+        const seenIds = new Set();
+        const merged = [];
+        for (const list of lists) {
+          for (const it of list) {
+            const id = it?.itemId;
+            if (id && seenIds.has(id)) continue;
+            if (id) seenIds.add(id);
+            merged.push(it);
+          }
+        }
+        return merged;
+      };
+
+      if (before) {
+        const pages = [];
+        const pageFrames = [];
+        let cursor = String(before);
+        let totalMsgs = 0;
+        let lastPage = null;
+        for (let step = 0; step < 4 && cursor; step += 1) {
+          const olderResp = await call('agentSession.history', {
+            sessionId,
+            direction: 'before',
+            cursor,
+            limit: 100,
+          }).catch(() => null);
+          if (!olderResp?.ok || !olderResp.result?.page) {
+            throw new Error(
+              olderResp?.error?.message || 'Could not load the chat history',
+            );
+          }
+          const olderPage = olderResp.result.page;
+          const olderItems = Array.isArray(olderPage.items) ? olderPage.items : [];
+          if (olderItems.length === 0) {
+            cursor = null;
+            break;
+          }
+          pages.unshift(olderItems);
+          pageFrames.unshift(olderPage);
+          totalMsgs += countConversational(olderItems);
+          lastPage = olderPage;
+          cursor = olderPage?.hasOlder ? olderPage?.window?.nextCursor ?? null : null;
+          if (totalMsgs >= 24) break;
+        }
+        const nextCursor = cursor ?? null;
+        return {
+          sessionId: lastPage?.sessionId || sessionId,
+          fence: null,
+          working: false,
+          rawItems: mergePages(pages),
+          submissions: collectSubmissions(pageFrames),
+          queuedMessages: [],
+          queuedMessageSendSupported: false,
+          acknowledgedAt: 0,
+          hasOlder: Boolean(nextCursor),
+          olderCursor: nextCursor,
+        };
+      }
+
       const [resp, activityMarks, hostCapabilities] = await Promise.all([
         call('agentSession.history', {
           sessionId,
@@ -1003,75 +1612,27 @@ export class OrcaPairedRpcClient {
         throw new Error(resp?.error?.message || 'Could not load the chat history');
       }
       const headPage = resp.result.page;
-      const pages = [Array.isArray(headPage.items) ? headPage.items : []];
-      const pageFrames = [headPage];
-      const countConversational = (arr) =>
-        arr.filter(
-          (it) =>
-            it?.body?.kind === 'message' &&
-            (it.body.role === 'user' || it.body.role === 'assistant'),
-        ).length;
-      let totalMsgs = countConversational(pages[0]);
-      let curPage = headPage;
-      for (let step = 0; step < 4 && totalMsgs < 24; step += 1) {
-        const nextCursor = curPage?.hasOlder ? curPage?.window?.nextCursor : null;
-        if (!nextCursor) break;
-        const olderResp = await call('agentSession.history', {
-          sessionId,
-          direction: 'before',
-          cursor: nextCursor,
-          limit: 100,
-        }).catch(() => null);
-        const olderPage = olderResp?.ok ? olderResp.result?.page : null;
-        const olderItems = Array.isArray(olderPage?.items) ? olderPage.items : [];
-        if (olderItems.length === 0) break;
-        pages.unshift(olderItems);
-        pageFrames.unshift(olderPage);
-        totalMsgs += countConversational(olderItems);
-        curPage = olderPage;
-      }
-      const seenIds = new Set();
-      const mergedItems = [];
-      for (const list of pages) {
-        for (const it of list) {
-          const id = it?.itemId;
-          if (id && seenIds.has(id)) continue;
-          if (id) seenIds.add(id);
-          mergedItems.push(it);
-        }
-      }
+      const headItems = Array.isArray(headPage.items) ? headPage.items : [];
       const resolvedSessionId = headPage.sessionId || sessionId;
       const paneKey = paneKeyForSession(resolvedSessionId);
       const acknowledgedAt = Number(
         activityMarks.acknowledgedAgentsByPaneKey[paneKey] ?? 0,
       );
-      const submissions = [];
-      const seenSubmissionIds = new Set();
-      for (const pageFrame of pageFrames) {
-        for (const sub of Array.isArray(pageFrame?.submissions) ? pageFrame.submissions : []) {
-          const clientMessageId =
-            typeof sub?.clientMessageId === 'string' ? sub.clientMessageId : '';
-          if (!clientMessageId || seenSubmissionIds.has(clientMessageId)) continue;
-          seenSubmissionIds.add(clientMessageId);
-          submissions.push({
-            clientMessageId,
-            dispatchState: typeof sub?.dispatchState === 'string' ? sub.dispatchState : '',
-            providerItemId:
-              typeof sub?.providerItemId === 'string' && sub.providerItemId
-                ? sub.providerItemId
-                : null,
-          });
-        }
-      }
+      const olderCursor =
+        headPage.hasOlder && typeof headPage.window?.nextCursor === 'string'
+          ? headPage.window.nextCursor
+          : null;
       return {
         sessionId: resolvedSessionId,
         fence: headPage.fence ?? null,
         working: Boolean(headPage.working),
-        rawItems: mergedItems,
-        submissions,
+        rawItems: headItems,
+        submissions: collectSubmissions([headPage]),
         queuedMessages: Array.isArray(headPage.queuedMessages) ? headPage.queuedMessages : [],
         queuedMessageSendSupported: hostCapabilities.includes(QUEUED_MESSAGES_RUNTIME_CAPABILITY),
         acknowledgedAt: Number.isFinite(acknowledgedAt) && acknowledgedAt > 0 ? acknowledgedAt : 0,
+        hasOlder: Boolean(olderCursor),
+        olderCursor,
       };
     });
   }
@@ -1517,6 +2078,26 @@ export class OrcaPairedRpcClient {
       const accResult = accResp?.ok ? accResp.result : null;
       const rateLimits = accResult?.rateLimits ?? null;
 
+      const accountIdOf = (ref) => {
+        if (typeof ref === 'string' && ref.trim()) return ref.trim();
+        for (const candidate of [ref?.accountId, ref?.id]) {
+          if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+        }
+        return null;
+      };
+      const emailOf = (value) =>
+        typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+      const accountsFor = (provId) => {
+        if (provId === 'antigravity') {
+          return [
+            ...(Array.isArray(rateLimits?.antigravityAccounts) ? rateLimits.antigravityAccounts : []),
+            ...(Array.isArray(accResult?.antigravity?.accounts) ? accResult.antigravity.accounts : []),
+          ];
+        }
+        const section = accResult?.[provId];
+        return Array.isArray(section?.accounts) ? section.accounts : [];
+      };
+
       const formatRateLimitRecord = (fallbackKey, rl) => {
         if (!rl || typeof rl !== 'object' || rl.status !== 'ok') return null;
         const provId = String(rl.provider || fallbackKey).toLowerCase();
@@ -1582,22 +2163,48 @@ export class OrcaPairedRpcClient {
           typeof rl.planType === 'string' && rl.planType !== 'free'
             ? rl.planType.replace(/_/g, ' ').toUpperCase()
             : null;
+        const meta = rl.usageMetadata && typeof rl.usageMetadata === 'object' ? rl.usageMetadata : null;
+        const readingAccount = meta?.readingAccount ?? null;
+        const attemptedAccount = meta?.attemptedAccount ?? null;
+        const metaAccount = meta?.account ?? null;
+        const section = accResult?.[provId];
+        const systemDefault = provId === 'codex' ? section?.systemDefault ?? null : null;
+        const refId =
+          accountIdOf(metaAccount) ??
+          accountIdOf(readingAccount) ??
+          accountIdOf(attemptedAccount) ??
+          (provId === 'claude' || provId === 'codex'
+            ? accountIdOf(section?.activeAccountId)
+            : null);
+        const matchedAccount = refId
+          ? accountsFor(provId).find((account) => accountIdOf(account) === refId) ?? null
+          : null;
+        const fallbackEmail =
+          provId === 'claude'
+            ? emailOf(section?.systemDefaultEmail ?? section?.email)
+            : provId === 'codex'
+              ? emailOf(systemDefault?.email ?? section?.email)
+              : provId === 'antigravity' && !refId
+                ? emailOf(accResult?.antigravity?.currentAccount?.email)
+                : null;
         const matchedEmail =
-          rl.usageMetadata?.readingAccount?.email ||
-          (provId === 'claude' && accResult?.claude?.email) ||
-          (provId === 'codex' && accResult?.codex?.email) ||
-          (provId === 'antigravity' &&
-            Array.isArray(rateLimits?.antigravityAccounts) &&
-            rateLimits.antigravityAccounts.find(
-              (a) => a?.id && a.id === rl.usageMetadata?.readingAccount?.accountId,
-            )?.email) ||
-          null;
-        const windowSig = windows
-          .map((w) => `${w.id}:${w.usedPercent}:${Math.round((w.resetsAt ?? 0) / 10_000)}`)
-          .join('|');
+          emailOf(metaAccount?.email) ||
+          emailOf(readingAccount?.email) ||
+          emailOf(attemptedAccount?.email) ||
+          emailOf(matchedAccount?.email) ||
+          (!refId ? fallbackEmail : null);
+        const fallbackId =
+          provId === 'codex'
+            ? accountIdOf(systemDefault?.providerAccountId)
+            : provId === 'antigravity'
+              ? accountIdOf(accResult?.antigravity?.selectedAccountId ?? accResult?.antigravity?.activeAccountId)
+              : null;
+        const accountId = matchedEmail ? null : refId ?? fallbackId;
         const accIdentity = matchedEmail
-          ? `email:${String(matchedEmail).trim().toLowerCase()}`
-          : `win:${rawPlan || ''}:${windowSig}`;
+          ? `email:${matchedEmail}`
+          : accountId
+            ? `id:${accountId}`
+            : `plan:${rawPlan || ''}`;
         const fingerprint = createHash('sha256')
           .update(`${provId}::${accIdentity}`)
           .digest('hex')
@@ -1742,23 +2349,28 @@ function normalizeRuntimeFence(value) {
   return undefined;
 }
 const REMOTE_KNOWN_MS = 30_000;
+const REMOTE_SCHEDULE_MS = 30_000;
+const SCHEDULE_REMOTE_WAIT_MS = 500;
 
 export class OrcaMultiHostClient {
   constructor({
     pairingFilePath,
     environmentsFilePath = join(homedir(), '.config', 'orca', 'orca-environments.json'),
     botsRootDir,
+    attachmentsRootDir,
     createHostClient,
   } = {}) {
     this.pairingFilePath = pairingFilePath;
     this.environmentsFilePath = environmentsFilePath;
     this.botsRootDir = botsRootDir;
+    this.attachmentsRootDir = attachmentsRootDir;
     this.createHostClient = createHostClient;
     this.clientsByHost = new Map();
     this.botHostMap = new Map();
     this.remoteKnown = new Map();
     this.remoteChatsKnown = new Map();
     this.remoteWrites = new Map();
+    this.remoteSchedules = new Map();
   }
 
   refreshClients() {
@@ -1777,6 +2389,7 @@ export class OrcaMultiHostClient {
               hostName: cfg.hostName,
               isLocal: cfg.isLocal,
               botsRootDir: this.botsRootDir,
+              ...(this.attachmentsRootDir ? {attachmentsRootDir: this.attachmentsRootDir} : {}),
             });
       nextMap.set(cfg.hostId, { cfg, client });
     }
@@ -1849,6 +2462,7 @@ export class OrcaMultiHostClient {
     const failedBots = [];
     const offlineHosts = [];
     const imagePathsByUid = new Map();
+    const filePathsByUid = new Map();
     const avatarPathsByBot = new Map();
     const remoteAvatarBots = new Map();
     let succeededHosts = 0;
@@ -1886,6 +2500,9 @@ export class OrcaMultiHostClient {
           for (const [k, v] of res.imagePathsByUid || []) {
             imagePathsByUid.set(k, v);
           }
+          for (const [k, v] of res.filePathsByUid || []) {
+            filePathsByUid.set(k, v);
+          }
           for (const [k, v] of res.avatarPathsByBot || []) {
             avatarPathsByBot.set(k, v);
           }
@@ -1913,6 +2530,7 @@ export class OrcaMultiHostClient {
       failedBots,
       offlineHosts,
       imagePathsByUid,
+      filePathsByUid,
       avatarPathsByBot,
       remoteAvatarBots,
     };
@@ -1926,6 +2544,14 @@ export class OrcaMultiHostClient {
 
   async readRemoteImage({ hostId, worktree, path }) {
     return this.resolveHost(hostId).client.readImage({ worktree, path });
+  }
+
+  async readRemoteItemFile({ hostId, path }) {
+    const { client } = this.resolveHost(hostId);
+    if (typeof client.readItemFile !== 'function') {
+      throw new Error('Could not load the attachment');
+    }
+    return client.readItemFile({path});
   }
 
   async markItem({ hostId, orcaBotId, uid, seen, unread }) {
@@ -2005,9 +2631,9 @@ export class OrcaMultiHostClient {
     return { groups, offlineHosts, avatarPathsByBot, remoteAvatarBots };
   }
 
-  async fetchChatThread({ hostId, sessionId, limit }) {
+  async fetchChatThread({ hostId, sessionId, limit, before }) {
     const { client } = this.resolveHost(hostId || 'local');
-    return client.fetchChatThread({ sessionId, limit });
+    return client.fetchChatThread({ sessionId, limit, ...(before ? {before} : {}) });
   }
 
   async readChatVisual({ hostId, sessionId, file }) {
@@ -2085,6 +2711,236 @@ export class OrcaMultiHostClient {
         expectedRuntimeFence,
       }),
     );
+  }
+
+  refreshRemoteSchedule(entry) {
+    const { cfg, client } = entry;
+    const pending = Promise.resolve()
+      .then(() => client.fetchScheduleHostData())
+      .then(
+        (data) => {
+          const normalized = {
+            ...normalizeHostSchedule({
+              hostId: cfg.hostId,
+              hostName: cfg.hostName,
+              ...data,
+            }),
+            botProfiles: data?.botProfiles ?? {},
+            avatarPathsByBot:
+              data?.avatarPathsByBot instanceof Map ? data.avatarPathsByBot : new Map(),
+            remoteAvatarBots:
+              data?.remoteAvatarBots instanceof Map ? data.remoteAvatarBots : new Map(),
+          };
+          const next = { data: normalized, error: null, at: Date.now(), pending: null };
+          this.remoteSchedules.set(cfg.hostId, next);
+          return next;
+        },
+        (error) => {
+          const previous = this.remoteSchedules.get(cfg.hostId) ?? {};
+          const next = { ...previous, error, at: Date.now(), pending: null };
+          this.remoteSchedules.set(cfg.hostId, next);
+          return next;
+        },
+      );
+    const previous = this.remoteSchedules.get(cfg.hostId) ?? {};
+    this.remoteSchedules.set(cfg.hostId, { ...previous, pending });
+    return pending;
+  }
+
+  async waitRemoteSchedule(promise, timeoutMs = SCHEDULE_REMOTE_WAIT_MS) {
+    if (!promise) return null;
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async readRemoteSchedule(entry, fresh) {
+    const { cfg } = entry;
+    const cached = this.remoteSchedules.get(cfg.hostId);
+    const stale = !cached?.data || Date.now() - cached.at >= REMOTE_SCHEDULE_MS;
+    let pending = cached?.pending;
+    if ((fresh || stale) && !pending) pending = this.refreshRemoteSchedule(entry);
+
+    if (cached?.data) {
+      // Keep showing the last in-memory scan while the paired host refreshes in the background,
+      // but report a failed refresh so the host is listed as offline.
+      if (!fresh) {
+        return { data: cached.data, offline: Boolean(cached.error) };
+      }
+      const awaited = await this.waitRemoteSchedule(pending);
+      const current = awaited ?? cached;
+      return { data: current.data ?? cached.data, offline: Boolean(current.error) };
+    }
+
+    const awaited = await this.waitRemoteSchedule(pending);
+    if (awaited?.data) return { data: awaited.data, offline: Boolean(awaited.error) };
+    if (awaited?.error) throw awaited.error;
+    throw failureError('Schedule refresh timed out', 'timeout');
+  }
+
+  async fetchSchedule({ fresh = false } = {}) {
+    const entries = this.refreshClients();
+    if (entries.length === 0) throw new PairingRequiredError();
+    const running = [];
+    const once = [];
+    const recurring = [];
+    const finished = [];
+    const bots = {};
+    const avatarPathsByBot = new Map();
+    const remoteAvatarBots = new Map();
+    const offlineHosts = [];
+    let succeeded = 0;
+    let firstError = null;
+
+    await Promise.all(
+      entries.map(async (entry) => {
+        const { cfg, client } = entry;
+        try {
+          let normalized;
+          let offline = false;
+          if (cfg.isLocal) {
+            const data = await client.fetchScheduleHostData();
+            normalized = {
+              ...normalizeHostSchedule({
+                hostId: cfg.hostId,
+                hostName: cfg.hostName,
+                ...data,
+              }),
+              botProfiles: data?.botProfiles ?? {},
+              avatarPathsByBot:
+                data?.avatarPathsByBot instanceof Map ? data.avatarPathsByBot : new Map(),
+              remoteAvatarBots:
+                data?.remoteAvatarBots instanceof Map ? data.remoteAvatarBots : new Map(),
+            };
+          } else {
+            const remote = await this.readRemoteSchedule(entry, fresh);
+            normalized = remote.data;
+            offline = remote.offline;
+          }
+          for (const [name, profile] of Object.entries(normalized.botProfiles ?? {})) {
+            bots[name] = {...profile, hostId: cfg.hostId, hostName: cfg.hostName};
+          }
+          for (const [name, path] of normalized.avatarPathsByBot ?? []) {
+            avatarPathsByBot.set(name, path);
+          }
+          for (const [name, meta] of normalized.remoteAvatarBots ?? []) {
+            remoteAvatarBots.set(name, {...meta, hostId: cfg.hostId});
+          }
+          if (offline) offlineHosts.push(cfg.hostName);
+          succeeded += 1;
+          running.push(...(normalized.running ?? []));
+          once.push(...(normalized.once ?? []));
+          recurring.push(...(normalized.recurring ?? []));
+          finished.push(...(normalized.finished ?? []));
+        } catch (err) {
+          if (!firstError) firstError = err;
+          offlineHosts.push(cfg.isLocal ? hostname() : cfg.hostName);
+        }
+      }),
+    );
+
+    if (succeeded === 0) throw firstError || new Error('Could not load the schedule');
+    return {
+      ...finalizeSchedule({ running, once, recurring, finished }),
+      bots,
+      avatarPathsByBot,
+      remoteAvatarBots,
+      offlineHosts: Array.from(new Set(offlineHosts)),
+    };
+  }
+
+  async fetchScheduleFinished({ now = Date.now() } = {}) {
+    const entries = this.refreshClients();
+    if (entries.length === 0) throw new PairingRequiredError();
+    const finished = [];
+    const offlineHosts = [];
+    let succeeded = 0;
+    let firstError = null;
+    await Promise.all(
+      entries.map(async (entry) => {
+        const { cfg, client } = entry;
+        try {
+          if (typeof client.fetchScheduleFinishedHostData !== 'function') {
+            throw new Error('Could not load finished tasks');
+          }
+          const data = await client.fetchScheduleFinishedHostData({ now });
+          finished.push(
+            ...buildFinishedSchedule({
+              hostId: cfg.hostId,
+              hostName: cfg.hostName,
+              automations: data?.automations ?? [],
+              worktrees: data?.worktrees ?? [],
+              bots: data?.bots ?? [],
+              repos: data?.repos ?? [],
+              runs: data?.runs ?? [],
+              now: data?.now ?? now,
+            }),
+          );
+          succeeded += 1;
+        } catch (err) {
+          if (!firstError) firstError = err;
+          offlineHosts.push(cfg.isLocal ? hostname() : cfg.hostName);
+        }
+      }),
+    );
+    if (succeeded === 0) throw firstError || new Error('Could not load finished tasks');
+    return {
+      finished: finalizeSchedule({ finished }).finished,
+      offlineHosts: Array.from(new Set(offlineHosts)),
+    };
+  }
+
+  async fetchScheduleItemDetail({ hostId, id } = {}) {
+    const { cfg, client } = this.resolveHost(hostId ?? 'local');
+    if (typeof client.fetchScheduleItemDetail !== 'function') {
+      throw new Error('Could not load the task details');
+    }
+    const detail = await client.fetchScheduleItemDetail({ id });
+    if (!detail) return null;
+    return {
+      ...detail,
+      hostId: cfg.hostId,
+      hostName: cfg.hostName,
+      conversation: detail.conversation
+        ? {...detail.conversation, hostId: cfg.hostId, hostName: cfg.hostName}
+        : null,
+    };
+  }
+
+  async updateScheduleAutomation({ hostId, id, dueAt, enabled, memo }) {
+    const { cfg, client } = this.resolveHost(hostId);
+    try {
+      return await client.updateScheduleAutomation({ id, dueAt, enabled, memo });
+    } finally {
+      this.remoteSchedules.delete(cfg.hostId);
+    }
+  }
+
+  async runScheduleAutomation({ hostId, id }) {
+    const { cfg, client } = this.resolveHost(hostId);
+    try {
+      return await client.runScheduleAutomation({ id });
+    } finally {
+      this.remoteSchedules.delete(cfg.hostId);
+    }
+  }
+
+  async removeScheduleAutomation({ hostId, id }) {
+    const { cfg, client } = this.resolveHost(hostId);
+    try {
+      return await client.removeScheduleAutomation({ id });
+    } finally {
+      this.remoteSchedules.delete(cfg.hostId);
+    }
   }
 
   async fetchOrcaUsage(nowMs = Date.now()) {

@@ -1,6 +1,6 @@
 {
   "name": "orca-bot-chat",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Orca Bot Chat: unofficial phone chat app for your Orca bots. Self-hosted, MIT.",
   "license": "MIT",
   "private": true,
@@ -26,7 +26,7 @@
     "prepack": "npm run build",
     "start": "node bin/orca-bot-chat.mjs",
     "pretest": "npm run theme:build",
-    "test": "vitest run src/app/App.test.tsx server/server.test.ts server/cli.test.ts server/demo.test.ts server/linkIcons.test.ts server/sw.test.ts server/usageLedger.test.ts server/providerUsage.test.ts server/usageFetch.test.ts server/usageCollector.test.ts src/components/patterns/patterns.test.tsx src/components/icons/AnimatedIcon.test.tsx src/themes/default/icons.test.tsx src/features/links/externalLink.test.ts src/features/links/linkSite.test.ts src/features/usage/UsageView.test.tsx plugin/tests/tailscale.test.ts plugin/tests/worker.test.ts plugin/tests/panel.test.ts",
+    "test": "vitest run src/app/App.test.tsx server/server.test.ts server/cli.test.ts server/demo.test.ts server/linkIcons.test.ts server/sw.test.ts server/usageLedger.test.ts server/providerUsage.test.ts server/usageFetch.test.ts server/usageCollector.test.ts server/schedule.test.ts src/components/patterns/patterns.test.tsx src/components/icons/AnimatedIcon.test.tsx src/themes/default/icons.test.tsx src/features/links/externalLink.test.ts src/features/links/linkSite.test.ts src/features/usage/UsageView.test.tsx src/features/schedule/ScheduleView.test.tsx plugin/tests/tailscale.test.ts plugin/tests/worker.test.ts plugin/tests/panel.test.ts",
     "plugin:build": "npm run build && tsc -p plugin/tsconfig.json --noEmit && node scripts/build-plugin.mjs",
     "capture:images": "node scripts/capture-demo-images.mjs",
     "icon:add": "node scripts/add-animated-icon.mjs",

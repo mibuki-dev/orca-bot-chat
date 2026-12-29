@@ -1,13 +1,15 @@
 import {createDecipheriv, createECDH, createHash, createPublicKey, hkdfSync, randomBytes, verify as cryptoVerify} from 'node:crypto';
-import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createServer as createHttpServer, request as httpRequest} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {brotliDecompressSync, gunzipSync} from 'node:zlib';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {createAccessGate, deviceAllowed, parseAccessConfig, renderDeniedPage, resolveAccessConfigPath} from './accessGate.mjs';
-import {buildSandboxedVisualDocument, createInboxHttpServer} from './index.mjs';
+import {buildSandboxedVisualDocument, createInboxHttpServer, normalizeChatThreadItems} from './index.mjs';
 import {localizeServerError, resolveLocale} from './messages.mjs';
+import {createUsageCollector} from './providerUsage.mjs';
+import {USAGE_PUSH_MAX_BYTES, USAGE_PUSH_RATE_LIMIT, createUsagePushStore} from './usagePush.mjs';
 import {extractItemLinks, formatOwnerAnswerComment, OrcaMultiHostClient, OrcaPairedRpcClient, splitOptionLabel} from './orcaRpc.mjs';
 import {
   b64urlDecode,
@@ -1191,6 +1193,7 @@ describe('Bot chat API and multi-provider usage API', () => {
             plan: 'Pro',
             email: 'secret-should-be-stripped@example.com',
             accountId: 'acct-should-be-stripped',
+            accountFingerprint: 'fp-should-be-stripped',
             workspaceId: 'wrk-should-be-stripped',
             orgId: 'org-should-be-stripped',
             windows: [{id: '5h', label: '5時間枠', usedPercent: 24, resetsAt: null}],
@@ -1267,6 +1270,7 @@ describe('Bot chat API and multi-provider usage API', () => {
       const usageText = await (await fetch(`${base}/api/usage`)).text();
       expect(usageText).not.toContain('secret-should-be-stripped');
       expect(usageText).not.toContain('acct-should-be-stripped');
+      expect(usageText).not.toContain('fp-should-be-stripped');
       expect(usageText).not.toContain('wrk-should-be-stripped');
       expect(usageText).not.toContain('org-should-be-stripped');
       const usageJson = JSON.parse(usageText);
@@ -1275,6 +1279,174 @@ describe('Bot chat API and multi-provider usage API', () => {
         'Claude',
         'OpenKodo',
       ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('accepts memory-only Oh My Pi Pass pushes and rejects invalid, oversized, denied, or cross-origin requests', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orca-usage-push-'));
+    tempDirs.push(dir);
+    const distDir = join(dir, 'dist');
+    mkdirSync(distDir);
+    writeFileSync(join(distDir, 'index.html'), '<!doctype html><title>ok</title>');
+    const home = join(dir, 'home');
+    const stateDir = join(dir, 'state');
+    mkdirSync(join(home, '.omp', 'agent'), {recursive: true});
+    mkdirSync(stateDir, {recursive: true});
+    const now = {value: Date.parse('2026-12-29T00:00:00.000Z')};
+    const pushStore = createUsagePushStore({now: () => now.value});
+    let admitted = true;
+    const rpcClient = {
+      needsPairing: () => false,
+      fetchOrcaUsage: async () => [],
+    };
+    const usageCollector = createUsageCollector({
+      rpcClient,
+      homeDir: home,
+      stateDir,
+      platform: 'linux',
+      xdgConfigHome: join(home, '.config'),
+      fetchImpl: async () => new Response('{}'),
+      now: () => now.value,
+      hostName: 'work-laptop',
+      log: () => {},
+      runOmpCommand: async () => '{}',
+      loadOmpModels: async () => ({models: []}),
+      usagePushStore: pushStore,
+    });
+    const server = createInboxHttpServer({
+      distDir,
+      stateDir,
+      publicOrigin: 'https://inbox.example.ts.net:9900',
+      checkAccess: async () =>
+        admitted
+          ? {admitted: true, device: {name: 'owner-phone', os: 'android'}}
+          : {admitted: false, deviceName: 'blocked-phone'},
+      rpcClient,
+      usageCollector,
+      usagePushStore: pushStore,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as {port: number}).port;
+      const base = `http://127.0.0.1:${port}`;
+      const origin = 'https://inbox.example.ts.net:9900';
+      const push = (body: unknown, headers: Record<string, string> = {}) =>
+        fetch(`${base}/api/usage/push`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin,
+            ...headers,
+          },
+          body: typeof body === 'string' ? body : JSON.stringify(body),
+        });
+      const windows = (usedPercent: number, localCostUsd: number) => [
+        {
+          id: '5h',
+          label: '5h window',
+          usedPercent,
+          resetsAt: now.value + 3600_000,
+          windowMinutes: 300,
+          localCostUsd,
+        },
+      ];
+
+      expect(
+        await (
+          await push(
+            {label: 'Atlas', windows: windows(57.3, 12.34)},
+            {origin: 'https://evil.example'},
+          )
+        ).status,
+      ).toBe(403);
+      expect(await (await push({label: 'Atlas', windows: windows(57.3, 12.34)})).status).toBe(200);
+      expect(await (await push({label: 'Scout', windows: windows(41.2, 4.56)})).status).toBe(200);
+      const usage = await (await fetch(`${base}/api/usage`)).json();
+      const cards = usage.providers.filter((p: {name: string}) => p.name === 'Oh My Pi Pass');
+      expect(cards.map((p: {hostName: string}) => p.hostName)).toEqual(['Atlas', 'Scout']);
+      expect(cards.every((p: {memoryOnly?: boolean}) => p.memoryOnly === true)).toBe(true);
+      expect(cards[0]?.windows?.[0]).toMatchObject({
+        id: '5h',
+        label: '5h window',
+        usedPercent: 57.3,
+        resetsAt: now.value + 3600_000,
+        windowMinutes: 300,
+        localCostUsd: 12.34,
+      });
+
+      for (const invalid of [
+        null,
+        {},
+        {label: 'Atlas'},
+        {label: '', windows: windows(10, 1)},
+        {label: 'Atlas', windows: []},
+        {label: 'Atlas', windows: [{id: '5h', usedPercent: 120}]},
+        {label: 'Atlas', windows: [{id: '5h', usedPercent: 10}], email: 'secret@example.com'},
+      ]) {
+        expect(await (await push(invalid)).status, JSON.stringify(invalid)).toBe(400);
+      }
+      const oversized = JSON.stringify({
+        label: 'x'.repeat(USAGE_PUSH_MAX_BYTES),
+        windows: windows(10, 1),
+      });
+      expect((await push(oversized)).status).toBe(413);
+
+      const stateText = readdirSync(stateDir)
+        .filter((name) => name.endsWith('.json'))
+        .map((name) => readFileSync(join(stateDir, name), 'utf8'))
+        .join('\n');
+      expect(stateText).not.toContain('Atlas');
+      expect(stateText).not.toContain('Scout');
+      expect(stateText).not.toContain('57.3');
+      expect(stateText).not.toContain('12.34');
+
+      admitted = false;
+      expect(await (await push({label: 'Nova', windows: windows(10, 1)})).status).toBe(403);
+      admitted = true;
+      const afterDenied = await (await fetch(`${base}/api/usage`)).json();
+      expect(
+        afterDenied.providers.filter((p: {name: string}) => p.name === 'Oh My Pi Pass'),
+      ).toHaveLength(2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('limits usage pushes to a fixed number per minute', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orca-usage-push-limit-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><title>ok</title>');
+    const server = createInboxHttpServer({
+      distDir: dir,
+      stateDir: join(dir, 'state'),
+      publicOrigin: 'https://inbox.example.ts.net:9900',
+      checkAccess: async () => ({admitted: true, device: {name: 'owner-phone', os: 'android'}}),
+      rpcClient: {fetchAllInbox: async () => ({bots: {}, items: []})},
+      usageCollector: async () => ({providers: []}),
+      usagePushStore: createUsagePushStore(),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as {port: number}).port;
+      const body = JSON.stringify({
+        label: 'Atlas',
+        windows: [{id: '5h', label: '5h window', usedPercent: 10, resetsAt: Date.now() + 3600_000}],
+      });
+      const push = () =>
+        fetch(`http://127.0.0.1:${port}/api/usage/push`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://inbox.example.ts.net:9900',
+          },
+          body,
+        });
+      for (let i = 0; i < USAGE_PUSH_RATE_LIMIT; i += 1) {
+        expect((await push()).status).toBe(200);
+      }
+      expect((await push()).status).toBe(429);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -1881,109 +2053,136 @@ describe('Bot chat API and multi-provider usage API', () => {
     }
   });
 
-  it('merges same-account Claude and Antigravity quota cards across Local and work-laptop while separating other accounts', async () => {
-    const {OrcaPairedRpcClient, OrcaMultiHostClient} = await import('./orcaRpc.mjs');
+  it('merges same-account Claude, Codex, and Antigravity cards across Local and work-laptop even when percentages differ', async () => {
     const localRpc = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local', isLocal: true});
     const remote = new OrcaPairedRpcClient('/unused', {
       hostId: 'work-laptop',
       hostName: 'work-laptop',
       isLocal: false,
     });
+    type SessionCall = (method: string) => Promise<unknown>;
+    const stub = (
+      client: OrcaPairedRpcClient,
+      sections: Record<string, unknown>,
+      rateLimits: Record<string, unknown>,
+    ) => {
+      Object.assign(client, {
+        withSession: async (fn: (call: SessionCall) => Promise<unknown>) =>
+          fn(async (method) => {
+            if (method === 'session.enableCapabilities') return {ok: true};
+            if (method === 'accounts.list') {
+              return {ok: true, result: {...sections, rateLimits}};
+            }
+            throw new Error(`unexpected ${method}`);
+          }),
+      });
+    };
 
-    (localRpc as unknown as {withSession: (fn: (call: (m: string) => Promise<unknown>) => Promise<unknown>) => Promise<unknown>}).withSession =
-      async (fn) =>
-        fn(async (method) => {
-          if (method === 'session.enableCapabilities') return {ok: true};
-          if (method === 'accounts.list') {
-            return {
-              ok: true,
-              result: {
-                rateLimits: {
-                  claude: {
-                    status: 'ok',
-                    provider: 'claude',
-                    planType: 'max_20x',
-                    usageMetadata: {readingAccount: {accountId: ''}, authProvenance: 'system'},
-                    session: {usedPercent: 40, resetsAt: 1798276800000, windowMinutes: 300},
-                    weekly: {usedPercent: 21, resetsAt: 1798473600000, windowMinutes: 10080},
-                  },
-                  antigravity: {
-                    status: 'ok',
-                    provider: 'antigravity',
-                    usageMetadata: {
-                      readingAccount: {accountId: 'localRpc-local-uuid'},
-                      authProvenance: 'host:account:localRpc-local-uuid',
-                    },
-                    buckets: [
-                      {
-                        id: 'gemini-5h',
-                        usedPercent: 30,
-                        resetsAt: 1798272043000,
-                        windowMinutes: 300,
-                      },
-                    ],
-                  },
-                },
-              },
-            };
-          }
-          throw new Error(`unexpected ${method}`);
-        });
+    stub(
+      localRpc,
+      {
+        claude: {accounts: [{id: 'local-claude-profile', email: 'same@example.com'}]},
+        codex: {systemDefault: {email: 'same-codex@example.com', providerAccountId: 'codex-account-1'}},
+      },
+      {
+        claude: {
+          status: 'ok',
+          provider: 'claude',
+          planType: 'max_20x',
+          usageMetadata: {readingAccount: {accountId: 'local-claude-profile'}},
+          session: {usedPercent: 40, resetsAt: 1798276800000, windowMinutes: 300},
+          weekly: {usedPercent: 21, resetsAt: 1798473600000, windowMinutes: 10080},
+        },
+        codex: {
+          status: 'ok',
+          provider: 'codex',
+          planType: 'plus',
+          usageMetadata: {readingAccount: {accountId: null}},
+          session: {usedPercent: 12, resetsAt: 1798276800000, windowMinutes: 300},
+          weekly: {usedPercent: 34, resetsAt: 1798473600000, windowMinutes: 10080},
+        },
+        antigravity: {
+          status: 'ok',
+          provider: 'antigravity',
+          usageMetadata: {
+            readingAccount: {accountId: 'localRpc-local-uuid'},
+            account: {id: null, email: 'same-ag@example.com'},
+          },
+          buckets: [
+            {
+              id: 'gemini-5h',
+              usedPercent: 30,
+              resetsAt: 1798272043000,
+              windowMinutes: 300,
+            },
+          ],
+        },
+      },
+    );
 
-    (remote as unknown as {withSession: (fn: (call: (m: string) => Promise<unknown>) => Promise<unknown>) => Promise<unknown>}).withSession =
-      async (fn) =>
-        fn(async (method) => {
-          if (method === 'session.enableCapabilities') return {ok: true};
-          if (method === 'accounts.list') {
-            return {
-              ok: true,
-              result: {
-                rateLimits: {
-                  claude: {
-                    status: 'ok',
-                    provider: 'claude',
-                    planType: 'max_20x',
-                    usageMetadata: {
-                      readingAccount: {accountId: 'remote-local-uuid'},
-                      authProvenance: 'host:account:remote-local-uuid',
-                    },
-                    session: {usedPercent: 40, resetsAt: 1798276800000, windowMinutes: 300},
-                    weekly: {usedPercent: 21, resetsAt: 1798473600000, windowMinutes: 10080},
-                  },
-                  antigravity: {
-                    status: 'ok',
-                    provider: 'antigravity',
-                    usageMetadata: {
-                      readingAccount: {accountId: 'remote-ag-uuid'},
-                      authProvenance: 'host:account:remote-ag-uuid',
-                    },
-                    buckets: [
-                      {
-                        id: 'gemini-5h',
-                        usedPercent: 30,
-                        resetsAt: 1798272043000,
-                        windowMinutes: 300,
-                      },
-                    ],
-                  },
-                },
-              },
-            };
-          }
-          throw new Error(`unexpected ${method}`);
-        });
+    stub(
+      remote,
+      {
+        claude: {accounts: [{id: 'remote-claude-profile', email: 'same@example.com'}]},
+        codex: {systemDefault: {email: 'same-codex@example.com', providerAccountId: 'codex-account-1'}},
+      },
+      {
+        claude: {
+          status: 'ok',
+          provider: 'claude',
+          planType: 'max_20x',
+          usageMetadata: {readingAccount: {accountId: 'remote-claude-profile'}},
+          session: {usedPercent: 44, resetsAt: 1798276800000, windowMinutes: 300},
+          weekly: {usedPercent: 25, resetsAt: 1798473600000, windowMinutes: 10080},
+        },
+        codex: {
+          status: 'ok',
+          provider: 'codex',
+          planType: 'plus',
+          usageMetadata: {readingAccount: {accountId: null}},
+          session: {usedPercent: 16, resetsAt: 1798276800000, windowMinutes: 300},
+          weekly: {usedPercent: 38, resetsAt: 1798473600000, windowMinutes: 10080},
+        },
+        antigravity: {
+          status: 'ok',
+          provider: 'antigravity',
+          usageMetadata: {
+            readingAccount: {accountId: 'remote-ag-uuid'},
+            account: {id: 'remote-ag-account', email: 'same-ag@example.com'},
+          },
+          buckets: [
+            {
+              id: 'gemini-5h',
+              usedPercent: 47,
+              resetsAt: 1798272043000,
+              windowMinutes: 300,
+            },
+          ],
+        },
+      },
+    );
 
     const multi = new OrcaMultiHostClient({});
-    (multi as unknown as {refreshClients: () => unknown[]}).refreshClients = () => [
-      {config: {hostId: 'work-laptop', isLocal: false}, client: remote},
-      {config: {hostId: 'local', isLocal: true}, client: localRpc},
-    ];
+    Object.assign(multi, {
+      refreshClients: () => [
+        {config: {hostId: 'work-laptop', isLocal: false}, client: remote},
+        {config: {hostId: 'local', isLocal: true}, client: localRpc},
+      ],
+    });
 
     const merged = await multi.fetchOrcaUsage();
     expect(merged.map((p: {name: string; hostName: string}) => `${p.name}@${p.hostName}`)).toEqual([
       'Claude@Local · work-laptop',
+      'Codex@Local · work-laptop',
       'Antigravity@Local · work-laptop',
     ]);
+    const percentages = (name: string) =>
+      merged
+        .find((p: {name: string}) => p.name === name)
+        ?.windows.map((w: {usedPercent: number}) => w.usedPercent);
+    expect(percentages('Claude')).toEqual([40, 21]);
+    expect(percentages('Codex')).toEqual([12, 34]);
+    expect(percentages('Antigravity')).toEqual([30]);
     const mergedClaude = merged.find((p: {name: string}) => p.name === 'Claude');
     expect(
       mergedClaude?.windows.map((w: {id: string; windowMinutes?: number | null}) => [
@@ -1998,6 +2197,184 @@ describe('Bot chat API and multi-provider usage API', () => {
     const antigravityWindows: Array<{windowMinutes?: number | null}> =
       mergedAntigravity?.windows ?? [];
     expect(antigravityWindows[0]?.windowMinutes ?? null).toBe(300);
+    const serialized = JSON.stringify(merged);
+    for (const hidden of [
+      'same@example.com',
+      'same-codex@example.com',
+      'same-ag@example.com',
+      'local-claude-profile',
+      'remote-claude-profile',
+      'codex-account-1',
+      'remote-ag-account',
+    ]) {
+      expect(serialized).not.toContain(hidden);
+    }
+  });
+
+  it('keeps cards for different accounts separate and labels each with its host', async () => {
+    const localRpc = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local', isLocal: true});
+    const remote = new OrcaPairedRpcClient('/unused', {
+      hostId: 'work-laptop',
+      hostName: 'work-laptop',
+      isLocal: false,
+    });
+    const stub = (client: OrcaPairedRpcClient, email: string) => {
+      Object.assign(client, {
+        withSession: async (fn: (call: (m: string) => Promise<unknown>) => Promise<unknown>) =>
+          fn(async (method) => {
+            if (method === 'session.enableCapabilities') return {ok: true};
+            if (method === 'accounts.list') {
+              return {
+                ok: true,
+                result: {
+                  claude: {accounts: [{id: `${email}-id`, email}]},
+                  rateLimits: {
+                    claude: {
+                      status: 'ok',
+                      provider: 'claude',
+                      usageMetadata: {readingAccount: {accountId: `${email}-id`}},
+                      session: {usedPercent: 40, resetsAt: 1798276800000, windowMinutes: 300},
+                    },
+                    antigravity: {
+                      status: 'ok',
+                      provider: 'antigravity',
+                      usageMetadata: {account: {id: null, email}},
+                      buckets: [
+                        {id: 'gemini-5h', usedPercent: 30, resetsAt: 1798272043000, windowMinutes: 300},
+                      ],
+                    },
+                  },
+                },
+              };
+            }
+            throw new Error(`unexpected ${method}`);
+          }),
+      });
+    };
+    stub(localRpc, 'local@example.com');
+    stub(remote, 'remote@example.com');
+
+    const multi = new OrcaMultiHostClient({});
+    Object.assign(multi, {
+      refreshClients: () => [
+        {config: {hostId: 'work-laptop', isLocal: false}, client: remote},
+        {config: {hostId: 'local', isLocal: true}, client: localRpc},
+      ],
+    });
+
+    const merged = await multi.fetchOrcaUsage();
+    expect(merged.map((p: {name: string; hostName: string}) => `${p.name}@${p.hostName}`)).toEqual([
+      'Claude@Local',
+      'Antigravity@Local',
+      'Claude@work-laptop',
+      'Antigravity@work-laptop',
+    ]);
+  });
+
+  it('prefers the shared account id over host-local reading account ids when email is missing', async () => {
+    const localRpc = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local', isLocal: true});
+    const remote = new OrcaPairedRpcClient('/unused', {
+      hostId: 'work-laptop',
+      hostName: 'work-laptop',
+      isLocal: false,
+    });
+    const stub = (
+      client: OrcaPairedRpcClient,
+      readingAccountId: string,
+      usedPercent: number,
+    ) => {
+      Object.assign(client, {
+        withSession: async (fn: (call: (m: string) => Promise<unknown>) => Promise<unknown>) =>
+          fn(async (method) => {
+            if (method === 'session.enableCapabilities') return {ok: true};
+            if (method === 'accounts.list') {
+              return {
+                ok: true,
+                result: {
+                  rateLimits: {
+                    antigravity: {
+                      status: 'ok',
+                      provider: 'antigravity',
+                      usageMetadata: {
+                        readingAccount: {accountId: readingAccountId},
+                        account: {id: 'shared-ag-account', email: null},
+                      },
+                      buckets: [
+                        {id: 'gemini-weekly', usedPercent, resetsAt: 1798947230000, windowMinutes: 10080},
+                      ],
+                    },
+                  },
+                },
+              };
+            }
+            throw new Error(`unexpected ${method}`);
+          }),
+      });
+    };
+    stub(localRpc, 'local-ag-reading-id', 48);
+    stub(remote, 'remote-ag-reading-id', 47);
+
+    const multi = new OrcaMultiHostClient({});
+    Object.assign(multi, {
+      refreshClients: () => [
+        {config: {hostId: 'work-laptop', isLocal: false}, client: remote},
+        {config: {hostId: 'local', isLocal: true}, client: localRpc},
+      ],
+    });
+
+    const merged = await multi.fetchOrcaUsage();
+    expect(merged.map((p: {name: string; hostName: string}) => `${p.name}@${p.hostName}`)).toEqual([
+      'Antigravity@Local · work-laptop',
+    ]);
+  });
+
+  it('does not use used percentages as account identity when account details are missing', async () => {
+    const localRpc = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local', isLocal: true});
+    const remote = new OrcaPairedRpcClient('/unused', {
+      hostId: 'work-laptop',
+      hostName: 'work-laptop',
+      isLocal: false,
+    });
+    const stub = (client: OrcaPairedRpcClient, usedPercent: number) => {
+      Object.assign(client, {
+        withSession: async (fn: (call: (m: string) => Promise<unknown>) => Promise<unknown>) =>
+          fn(async (method) => {
+            if (method === 'session.enableCapabilities') return {ok: true};
+            if (method === 'accounts.list') {
+              return {
+                ok: true,
+                result: {
+                  rateLimits: {
+                    antigravity: {
+                      status: 'ok',
+                      provider: 'antigravity',
+                      buckets: [
+                        {id: 'gemini-weekly', usedPercent, resetsAt: 1798947230000, windowMinutes: 10080},
+                      ],
+                    },
+                  },
+                },
+              };
+            }
+            throw new Error(`unexpected ${method}`);
+          }),
+      });
+    };
+    stub(localRpc, 48);
+    stub(remote, 47);
+
+    const multi = new OrcaMultiHostClient({});
+    Object.assign(multi, {
+      refreshClients: () => [
+        {config: {hostId: 'work-laptop', isLocal: false}, client: remote},
+        {config: {hostId: 'local', isLocal: true}, client: localRpc},
+      ],
+    });
+
+    const merged = await multi.fetchOrcaUsage();
+    expect(merged.map((p: {name: string; hostName: string}) => `${p.name}@${p.hostName}`)).toEqual([
+      'Antigravity@Local · work-laptop',
+    ]);
   });
 
   it('returns a failure when usage cannot be fetched from any Orca host', async () => {
@@ -2013,6 +2390,50 @@ describe('Bot chat API and multi-provider usage API', () => {
       },
     ];
     await expect(multi.fetchOrcaUsage()).rejects.toThrow('offline');
+  });
+
+  it('adds attachment URLs to returned queued files so they can be uploaded again', async () => {
+    const paths: string[] = [];
+    const entries = normalizeChatThreadItems([], {
+      queuedMessages: [
+        {
+          messageId: 'qm-att-1',
+          state: 'returned',
+          returnedReason: 'The bot stopped',
+          body: {
+            kind: 'message',
+            role: 'user',
+            blocks: [
+              {
+                type: 'text',
+                text: '写真つき\n[Attachment: notes.txt (/tmp/notes.txt)]',
+              },
+            ],
+          },
+        },
+      ],
+      registerAttachmentPath: (filePath: string) => {
+        paths.push(filePath);
+        return './api/chats/sess-att/attachment?token=t1';
+      },
+    });
+    expect(paths).toContain('/tmp/notes.txt');
+    expect(entries).toEqual([
+      expect.objectContaining({
+        id: 'queued-qm-att-1',
+        queuedMessageId: 'qm-att-1',
+        queued: true,
+        queuedState: 'returned',
+        returnedReason: 'The bot stopped',
+        text: '写真つき',
+        files: [
+          {
+            name: 'notes.txt',
+            url: './api/chats/sess-att/attachment?token=t1',
+          },
+        ],
+      }),
+    ]);
   });
 
   it('separates agent mail and item notices into one-line mail notices instead of owner bubbles', async () => {
@@ -3704,6 +4125,416 @@ describe('Image attachments in Needs You replies', () => {
   });
 });
 
+describe('File attachments in Needs You items', () => {
+  const makeFakeInboxClient = ({
+    hostId = 'local',
+    isLocal = true,
+    attachmentsRootDir,
+    items,
+    bots = [{id: 'bot-atlas', name: 'Atlas'}],
+  }: {
+    hostId?: string;
+    isLocal?: boolean;
+    attachmentsRootDir?: string;
+    items: Array<Record<string, unknown>>;
+    bots?: Array<Record<string, unknown>>;
+  }) => {
+    const client = new OrcaPairedRpcClient('/unused', {
+      hostId,
+      isLocal,
+      ...(attachmentsRootDir ? {attachmentsRootDir} : {}),
+    });
+    (client as unknown as {
+      withSession: (
+        fn: (call: (m: string, p: Record<string, unknown>) => Promise<unknown>) => Promise<unknown>,
+      ) => Promise<unknown>;
+    }).withSession = async (fn) =>
+      fn(async (method) => {
+        if (method === 'bots.list') return {ok: true, result: {bots}};
+        if (method === 'bots.items.owner.list') return {ok: true, result: {items}};
+        if (method === 'runtime.clientCapabilities.update') return {ok: true, result: {}};
+        throw new Error(`unexpected ${method}`);
+      });
+    return client;
+  };
+
+  it('lists referenced files, strips raw attachment paths from the body, serves PDF inline and other files as attachments, and rejects unsafe or unreferenced files', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'orca-item-files-state-'));
+    const distDir = mkdtempSync(join(tmpdir(), 'orca-item-files-dist-'));
+    const homeDir = mkdtempSync(join(tmpdir(), 'orca-item-files-home-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'orca-item-files-outside-'));
+    tempDirs.push(stateDir, distDir, homeDir, outsideDir);
+    const root = join(homeDir, '.config', 'orca', 'agent-session-attachments');
+    const uploadId = '11111111-1111-4111-8111-111111111111';
+    const uploadDir = join(root, uploadId);
+    mkdirSync(uploadDir, {recursive: true});
+
+    const pdfBytes = Buffer.from('%PDF-1.4\nlocal-plan\n', 'utf8');
+    const jpPdfBytes = Buffer.from('%PDF-1.4\nlocal-jp\n', 'utf8');
+    const htmlBytes = Buffer.from('<!doctype html><script>alert(1)</script>', 'utf8');
+    const planPath = join(uploadDir, 'plan.pdf');
+    const jpPath = join(uploadDir, '計画.pdf');
+    const htmlPath = join(uploadDir, 'page.html');
+    const missingPath = join(uploadDir, 'gone.pdf');
+    writeFileSync(planPath, pdfBytes);
+    writeFileSync(jpPath, jpPdfBytes);
+    writeFileSync(htmlPath, htmlBytes);
+
+    const outsidePdf = join(outsideDir, 'secret.pdf');
+    writeFileSync(outsidePdf, 'SECRET-OUTSIDE');
+    const symlinkPath = join(uploadDir, 'leak.pdf');
+    symlinkSync(outsidePdf, symlinkPath);
+    const outsideStore = join(
+      outsideDir,
+      'agent-session-attachments',
+      uploadId,
+      'outside-store.pdf',
+    );
+    mkdirSync(join(outsideDir, 'agent-session-attachments', uploadId), {recursive: true});
+    writeFileSync(outsideStore, 'OUTSIDE-STORE');
+    const traversalPath = `${uploadDir}/../../../../etc/hosts`;
+    const unreferencedPath = join(uploadDir, 'unreferenced.pdf');
+    writeFileSync(unreferencedPath, 'UNREFERENCED');
+
+    const imageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x4f]);
+    const imagePath = join(outsideDir, 'shot.png');
+    writeFileSync(imagePath, imageBytes);
+
+    const questionText = [
+      '確認してください。',
+      '',
+      `@${planPath}`,
+      `@${jpPath}`,
+      `@"${htmlPath}"`,
+      `@${missingPath}`,
+      `@${symlinkPath}`,
+      `@${traversalPath}`,
+      `@${outsideStore}`,
+      '',
+      'どちらにしますか？',
+    ].join('\n');
+
+    const rawItem = {
+      uid: 'uid-local-files',
+      number: 51,
+      title: '添付の確認',
+      status: 'needs_you',
+      question: {
+        eventId: 'e51',
+        text: questionText,
+        gist: `確認してください。 @${planPath}`,
+        images: [{path: imagePath, name: 'shot.png'}],
+        decisions: [{question: 'どうしますか？', replies: [{label: '進める'}]}],
+      },
+    };
+
+    const client = makeFakeInboxClient({
+      attachmentsRootDir: root,
+      items: [rawItem],
+    });
+    const server = createInboxHttpServer({
+      distDir,
+      stateDir,
+      publicOrigin: 'https://inbox.example.ts.net:9900',
+      checkAccess: async () => ({admitted: true, device: {name: 'owner-phone', os: 'android'}}),
+      rpcClient: client as never,
+      attachmentsRootDir: root,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const inbox = await (await fetch(`${base}/api/inbox`)).json();
+      const item = inbox.items.find((entry: {uid: string}) => entry.uid === 'uid-local-files');
+      expect(item.fullContext).toContain('確認してください。');
+      expect(item.fullContext).toContain('どちらにしますか？');
+      expect(item.fullContext).not.toContain('agent-session-attachments');
+      expect(item.summary).toBe('確認してください。');
+      expect(item.summary).not.toContain('agent-session-attachments');
+      expect(item.question).not.toContain('agent-session-attachments');
+      expect(item.images).toEqual([
+        {name: 'shot.png', url: './api/items/uid-local-files/images/0'},
+      ]);
+      expect(item.files).toEqual([
+        {
+          name: 'plan.pdf',
+          size: pdfBytes.length,
+          url: './api/items/uid-local-files/files/0',
+        },
+        {
+          name: '計画.pdf',
+          size: jpPdfBytes.length,
+          url: './api/items/uid-local-files/files/1',
+        },
+        {
+          name: 'page.html',
+          size: htmlBytes.length,
+          url: './api/items/uid-local-files/files/2',
+        },
+        {name: 'gone.pdf', missing: true},
+      ]);
+
+      const imgRes = await fetch(`${base}/api/items/uid-local-files/images/0`);
+      expect(imgRes.status).toBe(200);
+      expect(imgRes.headers.get('content-type')).toBe('image/png');
+      expect(Buffer.from(await imgRes.arrayBuffer())).toEqual(imageBytes);
+
+      const pdfRes = await fetch(`${base}/api/items/uid-local-files/files/0`);
+      expect(pdfRes.status).toBe(200);
+      expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+      expect(pdfRes.headers.get('content-disposition')).toMatch(/^inline;.*filename\*=UTF-8''plan\.pdf/);
+      expect(pdfRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
+
+      const jpRes = await fetch(`${base}/api/items/uid-local-files/files/1`);
+      expect(jpRes.status).toBe(200);
+      expect(jpRes.headers.get('content-type')).toBe('application/pdf');
+      expect(jpRes.headers.get('content-disposition')).toContain(
+        `filename*=UTF-8''%E8%A8%88%E7%94%BB.pdf`,
+      );
+      expect(jpRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await jpRes.arrayBuffer())).toEqual(jpPdfBytes);
+
+      const htmlRes = await fetch(`${base}/api/items/uid-local-files/files/2`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get('content-type')).not.toContain('html');
+      expect(htmlRes.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(htmlRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await htmlRes.arrayBuffer())).toEqual(htmlBytes);
+
+      expect((await fetch(`${base}/api/items/uid-local-files/files/3`)).status).toBe(404);
+      expect((await fetch(`${base}/api/items/uid-local-files/files/4`)).status).toBe(404);
+      expect((await fetch(`${base}/api/items/uid-other/files/0`)).status).toBe(404);
+      const queryProbe = await fetch(
+        `${base}/api/items/uid-local-files/files/0?path=${encodeURIComponent(outsidePdf)}`,
+      );
+      expect(Buffer.from(await queryProbe.arrayBuffer())).toEqual(pdfBytes);
+
+      rmSync(planPath);
+      const inboxAfter = await (await fetch(`${base}/api/inbox`)).json();
+      const refreshed = inboxAfter.items.find(
+        (entry: {uid: string}) => entry.uid === 'uid-local-files',
+      );
+      expect(refreshed.files).toEqual([
+        {name: 'plan.pdf', missing: true},
+        {
+          name: '計画.pdf',
+          size: jpPdfBytes.length,
+          url: './api/items/uid-local-files/files/1',
+        },
+        {
+          name: 'page.html',
+          size: htmlBytes.length,
+          url: './api/items/uid-local-files/files/2',
+        },
+        {name: 'gone.pdf', missing: true},
+      ]);
+      expect((await fetch(`${base}/api/items/uid-local-files/files/0`)).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('serves paired-host files through memory with no-store, marks unavailable or missing files, and keeps them out of disk and logs', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'orca-item-files-remote-state-'));
+    const distDir = mkdtempSync(join(tmpdir(), 'orca-item-files-remote-dist-'));
+    tempDirs.push(stateDir, distDir);
+    const localPairPath = join(stateDir, 'pairing.json');
+    const envsPath = join(stateDir, 'environments.json');
+    writeFileSync(
+      localPairPath,
+      JSON.stringify({
+        endpoint: 'ws://127.0.0.1:19981',
+        publicKeyB64: 'AA==',
+        deviceToken: 'tok-local-files',
+      }),
+    );
+    writeFileSync(
+      envsPath,
+      JSON.stringify({
+        version: 1,
+        environments: [
+          {
+            id: 'env-work-files',
+            name: 'work-laptop',
+            endpoints: [
+              {
+                id: 'ep-work-files',
+                kind: 'websocket',
+                endpoint: 'ws://100.64.0.23:19982',
+                publicKeyB64: 'BB==',
+                deviceToken: 'tok-work-files',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const remoteRoot =
+      '/Users/example/Library/Application Support/orca/agent-session-attachments/22222222-2222-4222-8222-222222222222';
+    const planPath = `${remoteRoot}/remote-plan.pdf`;
+    const htmlPath = `${remoteRoot}/remote-page.html`;
+    const gonePath = `${remoteRoot}/gone.pdf`;
+    const noRoutePath = `${remoteRoot}/no-route.pdf`;
+    const unreferencedPath = `${remoteRoot}/unreferenced.pdf`;
+    const marker = 'REMOTE-PDF-MARKER-95';
+    const pdfBytes = Buffer.from(`%PDF-1.4\n${marker}\n`, 'utf8');
+    const htmlBytes = Buffer.from('<!doctype html><script>alert(2)</script>', 'utf8');
+    const remoteFiles: Record<string, Buffer> = {
+      [planPath]: pdfBytes,
+      [htmlPath]: htmlBytes,
+    };
+    const readCalls: Array<{path: string; offset: number; length: number}> = [];
+    const remoteItems = [
+      {
+        uid: 'uid-remote-files',
+        number: 88,
+        title: '遠隔の添付',
+        status: 'needs_you',
+        question: {
+          eventId: 'e88',
+          text: [
+            '遠隔の確認です。',
+            '',
+            `@${planPath}`,
+            `@${htmlPath}`,
+            `@${gonePath}`,
+            `@${noRoutePath}`,
+            '',
+            'お願いします。',
+          ].join('\n'),
+          gist: `遠隔の確認です。 @${planPath}`,
+          decisions: [{question: '進めますか？', replies: [{label: 'はい'}]}],
+        },
+      },
+    ];
+
+    const multi = new OrcaMultiHostClient({
+      pairingFilePath: localPairPath,
+      environmentsFilePath: envsPath,
+      createHostClient: (hostCfg: {hostId: string; hostName: string; isLocal: boolean}) => {
+        const client = new OrcaPairedRpcClient('/unused', {...hostCfg});
+        (client as unknown as {
+          withSession: (
+            fn: (call: (m: string, p: Record<string, unknown>) => Promise<unknown>) => Promise<unknown>,
+          ) => Promise<unknown>;
+        }).withSession = async (fn) =>
+          fn(async (method, params) => {
+            if (hostCfg.isLocal) throw new Error(`local host must not be called: ${method}`);
+            if (method === 'bots.list') {
+              return {ok: true, result: {bots: [{id: 'bot-atlas', name: 'Atlas'}]}};
+            }
+            if (method === 'bots.items.owner.list') {
+              return {ok: true, result: {items: remoteItems}};
+            }
+            if (method === 'runtime.clientCapabilities.update') return {ok: true, result: {}};
+            if (method === 'agentSessionAttachment.readTextChunk') {
+              const path = String(params.path);
+              const offset = Number(params.offset);
+              const length = Number(params.length);
+              readCalls.push({path, offset, length});
+              if (path === gonePath) {
+                return {ok: false, error: {message: 'ENOENT: no such file or directory'}};
+              }
+              if (path === noRoutePath) {
+                return {ok: false, error: {message: 'unknown method'}};
+              }
+              const bytes = remoteFiles[path];
+              if (!bytes) return {ok: false, error: {message: 'ENOENT: no such file or directory'}};
+              const slice = bytes.subarray(offset, Math.min(bytes.length, offset + length));
+              return {
+                ok: true,
+                result: {
+                  size: bytes.length,
+                  snapshot: 'a'.repeat(64),
+                  contentBase64: slice.toString('base64'),
+                  bytesRead: slice.length,
+                  eof: offset + slice.length >= bytes.length,
+                },
+              };
+            }
+            throw new Error(`unexpected remote ${method}`);
+          });
+        return client;
+      },
+    });
+
+    const logLines: string[] = [];
+    const server = createInboxHttpServer({
+      distDir,
+      stateDir,
+      publicOrigin: 'https://inbox.example.ts.net:9900',
+      checkAccess: async () => ({admitted: true, device: {name: 'owner-phone', os: 'android'}}),
+      rpcClient: multi,
+      log: (line: string) => logLines.push(line),
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const inbox = await (await fetch(`${base}/api/inbox`)).json();
+      const item = inbox.items.find((entry: {uid: string}) => entry.uid === 'uid-remote-files');
+      expect(item.hostId).toBe('work-laptop');
+      expect(item.fullContext).not.toContain('agent-session-attachments');
+      expect(item.fullContext).not.toContain(marker);
+      expect(item.summary).not.toContain('agent-session-attachments');
+      expect(item.files).toEqual([
+        {
+          name: 'remote-plan.pdf',
+          size: pdfBytes.length,
+          url: './api/items/uid-remote-files/files/0',
+        },
+        {
+          name: 'remote-page.html',
+          size: htmlBytes.length,
+          url: './api/items/uid-remote-files/files/1',
+        },
+        {name: 'gone.pdf', missing: true},
+        {name: 'no-route.pdf', unavailable: true},
+      ]);
+      expect(readCalls.some((call) => call.path === unreferencedPath)).toBe(false);
+
+      const pdfRes = await fetch(`${base}/api/items/uid-remote-files/files/0`);
+      expect(pdfRes.status).toBe(200);
+      expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+      expect(pdfRes.headers.get('content-disposition')).toMatch(/^inline;.*filename\*=UTF-8''remote-plan\.pdf/);
+      expect(pdfRes.headers.get('cache-control')).toBe('no-store');
+      expect(pdfRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
+
+      const htmlRes = await fetch(`${base}/api/items/uid-remote-files/files/1`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get('content-type')).not.toContain('html');
+      expect(htmlRes.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(htmlRes.headers.get('cache-control')).toBe('no-store');
+      expect(htmlRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await htmlRes.arrayBuffer())).toEqual(htmlBytes);
+
+      expect((await fetch(`${base}/api/items/uid-remote-files/files/2`)).status).toBe(404);
+      expect((await fetch(`${base}/api/items/uid-remote-files/files/3`)).status).toBe(404);
+      expect((await fetch(`${base}/api/items/uid-remote-files/files/4`)).status).toBe(404);
+
+      for (const file of readdirSync(stateDir)) {
+        const full = join(stateDir, file);
+        if (statSync(full).isFile()) {
+          const text = readFileSync(full).toString('utf8');
+          expect(text).not.toContain(marker);
+          expect(text).not.toContain(planPath);
+        }
+      }
+      expect(logLines.join('\n')).not.toContain(marker);
+      expect(logLines.join('\n')).not.toContain(planPath);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
 describe('Link extraction from Needs You items', () => {
   it('extracts URLs from body, waiting comments, comments, and questions without duplicates', () => {
     const links = extractItemLinks({
@@ -4930,5 +5761,230 @@ describe('Before connecting to Orca', () => {
       JSON.stringify({endpoint: 'ws://127.0.0.1:6791', publicKeyB64: 'AA==', deviceToken: 'tok'}),
     );
     expect(multi.needsPairing()).toBe(false);
+  });
+});
+
+describe('#112 split thread reads', () => {
+  it('returns the tail with an older cursor, serves older entries on the second call, and prefetch does not advance the seen tail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orca-split-thread-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><title>ok</title>');
+    const calls: Array<{sessionId: string; before?: string; limit?: number}> = [];
+    const rawTail = [
+      {
+        itemId: 'u1',
+        body: {kind: 'message', role: 'user', blocks: [{type: 'text', text: 'あとで確認'}]},
+      },
+      {
+        itemId: 'a1',
+        body: {kind: 'message', role: 'assistant', blocks: [{type: 'text', text: '確認しました'}]},
+      },
+    ];
+    const rawOlder = [
+      {
+        itemId: 'u0',
+        body: {kind: 'message', role: 'user', blocks: [{type: 'text', text: '最初の質問'}]},
+      },
+      {
+        itemId: 'a0',
+        body: {kind: 'message', role: 'assistant', blocks: [{type: 'text', text: '最初の返事'}]},
+      },
+    ];
+    const rpcClient = {
+      fetchAllInbox: async () => ({bots: {}, items: [], failedBots: [], offlineHosts: []}),
+      fetchAllChats: async () => ({groups: [], offlineHosts: []}),
+      fetchChatThread: async ({
+        sessionId,
+        before,
+        limit,
+      }: {
+        sessionId: string;
+        before?: string;
+        limit?: number;
+      }) => {
+        calls.push({sessionId, before, limit});
+        if (before === 'cursor-older') {
+          return {
+            sessionId,
+            fence: 1,
+            working: false,
+            rawItems: rawOlder,
+            submissions: [],
+            queuedMessages: [],
+            hasOlder: false,
+            olderCursor: null,
+          };
+        }
+        return {
+          sessionId,
+          fence: 1,
+          working: false,
+          rawItems: rawTail,
+          submissions: [],
+          queuedMessages: [],
+          hasOlder: true,
+          olderCursor: 'cursor-older',
+        };
+      },
+    };
+    const server = createInboxHttpServer({
+      distDir: dir,
+      stateDir: dir,
+      publicOrigin: 'https://inbox.example.ts.net:9900',
+      checkAccess: async () => ({admitted: true, device: {name: 'owner-phone', os: 'android'}}),
+      rpcClient: rpcClient as never,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as {port: number}).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const prefetch = (await (
+        await fetch(`${base}/api/chats/sess-split?host=local&prefetch=1&unread=1`)
+      ).json()) as {
+        entries: Array<{id: string}>;
+        hasOlder?: boolean;
+        olderCursor?: string | null;
+        firstUnreadEntryId?: string | null;
+      };
+      expect(prefetch.entries.map((entry) => entry.id)).toEqual(['u1', 'a1']);
+      expect(prefetch.hasOlder).toBe(true);
+      expect(prefetch.olderCursor).toBe('cursor-older');
+      expect(prefetch.firstUnreadEntryId).toBe('a1');
+
+      const opened = (await (
+        await fetch(`${base}/api/chats/sess-split?host=local&unread=1`)
+      ).json()) as {firstUnreadEntryId?: string | null};
+      expect(opened.firstUnreadEntryId).toBe('a1');
+
+      const older = (await (
+        await fetch(`${base}/api/chats/sess-split?host=local&older=cursor-older`)
+      ).json()) as {
+        entries: Array<{id: string}>;
+        hasOlder?: boolean;
+      };
+      expect(older.entries.map((entry) => entry.id)).toEqual(['u0', 'a0']);
+      expect(older.hasOlder).toBe(false);
+      expect(calls.some((call) => call.before === 'cursor-older')).toBe(true);
+
+      const settled = (await (await fetch(`${base}/api/chats/sess-split?host=local`)).json()) as {
+        firstUnreadEntryId?: string | null;
+      };
+      expect(settled.firstUnreadEntryId).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('keeps the tail and older Orca history pages separate in fetchChatThread', async () => {
+    const calls: Array<{method: string; params: Record<string, unknown>}> = [];
+    const client = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local'});
+    (client as unknown as {
+      withSession: (
+        fn: (
+          call: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+        ) => Promise<unknown>,
+      ) => Promise<unknown>;
+    }).withSession = (fn) =>
+      fn(async (method, params = {}) => {
+        calls.push({method, params});
+        if (method === 'runtime.clientCapabilities.update') return {ok: true};
+        if (method === 'ui.get') return {ok: true, result: {ui: {}}};
+        if (method === 'status.get') return {ok: true, result: {capabilities: []}};
+        if (method === 'agentSession.history') {
+          if (params.direction === 'before') {
+            expect(params.cursor).toBe('c-older');
+            return {
+              ok: true,
+              result: {
+                page: {
+                  sessionId: 'sess-split',
+                  fence: 2,
+                  working: false,
+                  hasOlder: false,
+                  window: {nextCursor: null},
+                  items: [
+                    {
+                      itemId: 'older-1',
+                      body: {
+                        kind: 'message',
+                        role: 'user',
+                        blocks: [{type: 'text', text: '古い文'}],
+                      },
+                    },
+                  ],
+                  submissions: [],
+                },
+              },
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              page: {
+                sessionId: 'sess-split',
+                fence: 2,
+                working: false,
+                hasOlder: true,
+                window: {nextCursor: 'c-older'},
+                items: [
+                  {
+                    itemId: 'tail-1',
+                    body: {
+                      kind: 'message',
+                      role: 'assistant',
+                      blocks: [{type: 'text', text: '新しい文'}],
+                    },
+                  },
+                ],
+                submissions: [],
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+    const tail = (await client.fetchChatThread({sessionId: 'sess-split'})) as {
+      rawItems: Array<{itemId: string}>;
+      hasOlder?: boolean;
+      olderCursor?: string | null;
+    };
+    expect(tail.rawItems.map((item) => item.itemId)).toEqual(['tail-1']);
+    expect(tail.hasOlder).toBe(true);
+    expect(tail.olderCursor).toBe('c-older');
+    expect(
+      calls.filter((call) => call.method === 'agentSession.history').map((call) => call.params.direction),
+    ).toEqual(['tail']);
+
+    calls.length = 0;
+    const older = (await client.fetchChatThread({
+      sessionId: 'sess-split',
+      before: 'c-older',
+    })) as {rawItems: Array<{itemId: string}>; hasOlder?: boolean};
+    expect(older.rawItems.map((item) => item.itemId)).toEqual(['older-1']);
+    expect(older.hasOlder).toBe(false);
+    expect(
+      calls.filter((call) => call.method === 'agentSession.history').map((call) => call.params.direction),
+    ).toEqual(['before']);
+  });
+
+  it('fails the older history call when Orca rejects the before page', async () => {
+    const client = new OrcaPairedRpcClient('/unused', {hostId: 'local', hostName: 'local'});
+    (client as unknown as {
+      withSession: (
+        fn: (
+          call: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+        ) => Promise<unknown>,
+      ) => Promise<unknown>;
+    }).withSession = (fn) =>
+      fn(async (method) => {
+        if (method === 'runtime.clientCapabilities.update') return {ok: true};
+        if (method === 'agentSession.history') {
+          return {ok: false, error: {message: 'history unavailable'}};
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+    await expect(
+      client.fetchChatThread({sessionId: 'sess-split', before: 'c-older'}),
+    ).rejects.toThrow(/history unavailable|Could not load/);
   });
 });

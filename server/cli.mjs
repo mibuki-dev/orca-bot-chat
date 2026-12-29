@@ -7,7 +7,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import {homedir} from 'node:os';
+import {homedir, hostname} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createAccessGate, resolveAccessConfigPath} from './accessGate.mjs';
@@ -20,6 +20,8 @@ import {
 import {createInboxHttpServer, ownerLoginFromTailscale} from './index.mjs';
 import {OrcaMultiHostClient} from './orcaRpc.mjs';
 import {requestPairingOffer} from './pair.mjs';
+import {collectOmpPushPayload} from './providerUsage.mjs';
+import {validateUsagePushPayload} from './usagePush.mjs';
 import {generateVapidKeyPair, loadVapidKeyPair} from './webpush.mjs';
 
 function resolveDefaultPackageRoot() {
@@ -60,6 +62,7 @@ Starts this unofficial web UI for chatting with your Orca bots in one command.
 Usage:
   node orca-bot-chat [--demo] [--port <port>]
   node orca-bot-chat pair
+  node orca-bot-chat usage push --to <url> [--label <name>] [--dry-run]
 
 Get started:
   git clone --depth 1 https://github.com/mibuki-dev/orca-bot-chat
@@ -74,6 +77,11 @@ Options:
   --port <port>  Port to listen on (live default: ${DEFAULT_LIVE_PORT}, demo default: ${DEFAULT_DEMO_PORT})
   -h, --help     Show this help
   -v, --version  Show the version
+
+Usage push:
+  --to <url>     Screen URL to send Oh My Pi Pass quota to
+  --label <name> Device name shown on the card (default: this machine's host name)
+  --dry-run      Print the JSON payload without sending it
 
 First run:
   - Finds your Orca config automatically (such as ~/.config/orca)
@@ -91,6 +99,13 @@ First run:
     buildingDist: 'Building dist/...\n',
     buildFailed: 'Build failed. Check the output of npm run build.',
     loopbackOnly: 'Bind to 127.0.0.1 or ::1 (loopback) only.\n',
+    usagePushMissingTo: 'Missing --to <url> for usage push',
+    usagePushBadTo: '--to must be an http or https URL',
+    usagePushCollectFailed: (detail) => `Could not collect Oh My Pi Pass usage: ${detail}`,
+    usagePushSendFailed: (status, detail) =>
+      `Could not send usage push (HTTP ${status}${detail ? `: ${detail}` : ''})`,
+    usagePushNetworkFailed: (detail) => `Could not send usage push: ${detail}`,
+    usagePushSent: (label, count) => `Sent ${count} Oh My Pi Pass window(s) as ${label}.\n`,
     portInUse: (port) => `Port ${port} is in use. Choose another port with --port.`,
     serverStartFailed: (detail) => `Could not start the server: ${detail}`,
     demoBanner: (version, url) =>
@@ -153,8 +168,66 @@ function parsePortNumber(raw, label, text) {
   return port;
 }
 
+function parseUsagePushArgs(argv, text) {
+  let to = null;
+  let label = null;
+  let dryRun = false;
+  let help = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+      continue;
+    }
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--to' || arg.startsWith('--to=')) {
+      const raw = arg === '--to' ? argv[++index] : arg.slice('--to='.length);
+      if (typeof raw !== 'string' || !raw.trim()) throw new Error(text.usagePushMissingTo);
+      to = raw.trim();
+      continue;
+    }
+    if (arg === '--label' || arg.startsWith('--label=')) {
+      const raw = arg === '--label' ? argv[++index] : arg.slice('--label='.length);
+      if (typeof raw !== 'string' || !raw.trim()) throw new Error(text.unknownArg(arg));
+      label = raw.trim();
+      continue;
+    }
+    throw new Error(text.unknownArg(arg));
+  }
+  if (!help && !to) throw new Error(text.usagePushMissingTo);
+  if (to) {
+    let url;
+    try {
+      url = new URL(to);
+    } catch {
+      throw new Error(text.usagePushBadTo);
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+      throw new Error(text.usagePushBadTo);
+    }
+  }
+  return {
+    help,
+    version: false,
+    demo: false,
+    pair: false,
+    port: null,
+    usagePush: true,
+    to,
+    label,
+    dryRun,
+  };
+}
+
 export function parseCliArgs(argv, env = process.env) {
   const text = CLI_TEXT.en;
+  if (argv[0] === 'usage') {
+    if (argv[1] !== 'push') throw new Error(text.unknownArg(argv[1] ?? 'usage'));
+    return parseUsagePushArgs(argv.slice(2), text);
+  }
   let demo = nonEmptyEnv(env, 'ORCA_BOT_CHAT_DEMO') === '1';
   let portOverride = null;
   let help = false;
@@ -199,6 +272,7 @@ export function parseCliArgs(argv, env = process.env) {
     demo,
     pair,
     port: portOverride ?? envPort ?? (demo ? DEFAULT_DEMO_PORT : DEFAULT_LIVE_PORT),
+    usagePush: false,
   };
 }
 
@@ -367,6 +441,84 @@ function ensureDist({packageRoot, distDir, explicitDist, stdout, text}) {
   return {ok: true};
 }
 
+export async function runUsagePush({
+  to,
+  label = null,
+  dryRun = false,
+  home = homedir(),
+  env = process.env,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  text = CLI_TEXT.en,
+  fetchImpl = globalThis.fetch,
+  runOmpCommand,
+  loadOmpModels,
+  now = () => Date.now(),
+  timeZone = null,
+  xdgConfigHome = null,
+} = {}) {
+  let target;
+  try {
+    target = new URL(String(to));
+  } catch {
+    stderr.write(`${text.usagePushBadTo}\n`);
+    return {code: 2};
+  }
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+    stderr.write(`${text.usagePushBadTo}\n`);
+    return {code: 2};
+  }
+  const stateDir =
+    nonEmptyEnv(env, 'ORCA_BOT_CHAT_STATE') || join(home, '.local', 'state', 'orca-bot-chat');
+  let payload;
+  try {
+    payload = await collectOmpPushPayload({
+      label: typeof label === 'string' && label.trim() ? label.trim() : hostname(),
+      homeDir: home,
+      stateDir,
+      now,
+      timeZone,
+      xdgConfigHome,
+      runOmpCommand,
+      loadOmpModels,
+    });
+  } catch (error) {
+    stderr.write(
+      `${text.usagePushCollectFailed(error instanceof Error ? error.message : String(error))}\n`,
+    );
+    return {code: 1};
+  }
+  const checked = validateUsagePushPayload(payload);
+  if (!checked.ok) {
+    stderr.write(text.error(checked.error));
+    return {code: 2};
+  }
+  if (dryRun) {
+    stdout.write(`${JSON.stringify(checked.value, null, 2)}\n`);
+    return {code: 0, payload: checked.value};
+  }
+  const body = JSON.stringify(checked.value);
+  try {
+    const response = await fetchImpl(new URL('/api/usage/push', target).toString(), {
+      method: 'POST',
+      headers: {'content-type': 'application/json', origin: target.origin},
+      body,
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      stderr.write(`${text.usagePushSendFailed(response.status, detail.slice(0, 200))}\n`);
+      return {code: 1};
+    }
+    stdout.write(text.usagePushSent(checked.value.label, checked.value.windows.length));
+    return {code: 0, payload: checked.value, status: response.status};
+  } catch (error) {
+    stderr.write(
+      `${text.usagePushNetworkFailed(error instanceof Error ? error.message : String(error))}\n`,
+    );
+    return {code: 1};
+  }
+}
+
 export async function startCli(argv, options = {}) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -391,6 +543,24 @@ export async function startCli(argv, options = {}) {
   if (args.version) {
     stdout.write(`${version}\n`);
     return {code: 0};
+  }
+  if (args.usagePush) {
+    return runUsagePush({
+      to: args.to,
+      label: args.label,
+      dryRun: args.dryRun,
+      home,
+      env,
+      stdout,
+      stderr,
+      text,
+      fetchImpl: options.fetchImpl ?? globalThis.fetch,
+      runOmpCommand: options.runOmpCommand,
+      loadOmpModels: options.loadOmpModels,
+      now: options.now ?? (() => Date.now()),
+      timeZone: options.timeZone ?? null,
+      xdgConfigHome: nonEmptyEnv(env, 'XDG_CONFIG_HOME') || null,
+    });
   }
   if (args.pair) {
     return runPair({home, platform, env, stdout, stderr, text, orcaSpawn: options.orcaSpawn});

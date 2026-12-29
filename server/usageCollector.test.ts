@@ -5,7 +5,8 @@ import {createElement} from 'react';
 import {act, cleanup, render} from '@testing-library/react';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {UsageView} from '../src/features/usage/UsageView';
-import {createUsageCollector} from './providerUsage.mjs';
+import {collectOmpPushPayload, createUsageCollector} from './providerUsage.mjs';
+import {createUsagePushStore} from './usagePush.mjs';
 
 const tempDirs: string[] = [];
 
@@ -29,6 +30,10 @@ type ProviderCard = {
   updatedAt?: number | null;
 };
 type UsageSnapshot = {pending: boolean; indexing?: boolean; providers: ProviderCard[]};
+type UsagePushStore = {
+  put(payload: {label: string; windows: UsageWindow[]}): unknown;
+  list(): Array<{label: string; windows: UsageWindow[]; receivedAt: number}>;
+};
 type FakeFetch = typeof fetch;
 type FakeRpc = {fetchOrcaUsage?: () => Promise<unknown[]>};
 type RunOmpCommand = (
@@ -104,6 +109,7 @@ function makeCollector(options: {
   timeoutMs?: number;
   ttlMs?: number;
   graceMs?: number;
+  usagePushStore?: UsagePushStore;
 }) {
   return createUsageCollector({
     rpcClient: options.rpcClient,
@@ -120,6 +126,7 @@ function makeCollector(options: {
     ...(options.timeoutMs != null ? {timeoutMs: options.timeoutMs} : {}),
     ...(options.ttlMs != null ? {ttlMs: options.ttlMs} : {}),
     ...(options.graceMs != null ? {graceMs: options.graceMs} : {}),
+    ...(options.usagePushStore ? {usagePushStore: options.usagePushStore} : {}),
   }) as unknown as (options?: {fresh?: boolean}) => Promise<UsageSnapshot>;
 }
 
@@ -500,6 +507,134 @@ describe('Usage collector keeping previous numbers and refreshing in the backgro
     expect(provider(stale, 'Claude').error).toBeNull();
     expect(provider(stale, 'Claude').windows[0]!.usedPercent).toBe(28);
     expect(provider(stale, 'Codex').error).toBeNull();
+  });
+
+  it('drops a stale duplicate card after the same account merges across hosts', async () => {
+    const {home, state} = tempHome();
+    const now = {value: 1_830_000_000_000};
+    const windows = (usedPercent: number) => [
+      {
+        id: 'gemini-weekly',
+        label: 'Weekly',
+        usedPercent,
+        resetsAt: now.value + 7 * 86_400_000,
+        windowMinutes: 10080,
+      },
+    ];
+    const local = {
+      id: 'orca-antigravity-local',
+      name: 'Antigravity',
+      source: 'orca',
+      hostName: 'Local',
+      configured: true,
+      error: null,
+      plan: null,
+      accountFingerprint: 'fp-same-account',
+      windows: windows(48),
+      creditsRemainingUsd: null,
+      creditsLimitUsd: null,
+      updatedAt: now.value,
+    };
+    const remote = {
+      ...local,
+      id: 'orca-antigravity-laptop',
+      hostName: 'work-laptop',
+      memoryOnly: true,
+      windows: windows(47),
+    };
+    let phase = 0;
+    const rpcClient: FakeRpc = {
+      fetchOrcaUsage: async () => {
+        if (phase === 0) {
+          phase = 1;
+          return [local, remote];
+        }
+        return [{...local, hostName: 'Local · work-laptop', memoryOnly: true}];
+      },
+    };
+    const collect = makeCollector({home, state, now, rpcClient});
+
+    const first = await collect();
+    expect(
+      first.providers
+        .filter((p) => p.name === 'Antigravity')
+        .map((p) => `${p.hostName}:${p.windows[0]!.usedPercent}`),
+    ).toEqual(['Local:48', 'work-laptop:47']);
+
+    now.value += 60_000;
+    const second = await collect();
+    const cards = second.providers.filter((p) => p.name === 'Antigravity');
+    expect(cards.map((p) => p.hostName)).toEqual(['Local · work-laptop']);
+    expect(JSON.stringify(second)).not.toContain('fp-same-account');
+
+    const cacheTexts = readdirSync(state)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => readFileSync(join(state, name), 'utf8'));
+    expect(cacheTexts.join('\n')).not.toContain('fp-same-account');
+  });
+
+  it('drops a stale card when the fingerprint changes and a fresh card covers its host', async () => {
+    const {home, state} = tempHome();
+    const now = {value: 1_830_000_000_000};
+    const windows = (usedPercent: number) => [
+      {
+        id: 'gemini-weekly',
+        label: 'Weekly',
+        usedPercent,
+        resetsAt: now.value + 7 * 86_400_000,
+        windowMinutes: 10080,
+      },
+    ];
+    const local = {
+      id: 'orca-antigravity-local',
+      name: 'Antigravity',
+      source: 'orca',
+      hostName: 'Local',
+      configured: true,
+      error: null,
+      plan: null,
+      accountFingerprint: 'fp-host-local',
+      windows: windows(48),
+      creditsRemainingUsd: null,
+      creditsLimitUsd: null,
+      updatedAt: now.value,
+    };
+    const remote = {
+      ...local,
+      id: 'orca-antigravity-laptop',
+      hostName: 'work-laptop',
+      memoryOnly: true,
+      accountFingerprint: 'fp-host-remote',
+      windows: windows(47),
+    };
+    let phase = 0;
+    const rpcClient: FakeRpc = {
+      fetchOrcaUsage: async () => {
+        if (phase === 0) {
+          phase = 1;
+          return [local, remote];
+        }
+        return [
+          {
+            ...local,
+            hostName: 'Local · work-laptop',
+            memoryOnly: true,
+            accountFingerprint: 'fp-shared-email',
+          },
+        ];
+      },
+    };
+    const collect = makeCollector({home, state, now, rpcClient});
+
+    const first = await collect();
+    expect(
+      first.providers.filter((p) => p.name === 'Antigravity').map((p) => p.hostName),
+    ).toEqual(['Local', 'work-laptop']);
+
+    now.value += 60_000;
+    const second = await collect();
+    const cards = second.providers.filter((p) => p.name === 'Antigravity');
+    expect(cards.map((p) => p.hostName)).toEqual(['Local · work-laptop']);
   });
 });
 
@@ -1014,6 +1149,149 @@ describe('omp remaining quota (Oh My Pi Pass)', () => {
     const restarted = makeCollector({home, state, now, rpcClient, runOmpCommand});
     const afterRestart = await waitForIdle(restarted);
     expect(provider(afterRestart, 'Oh My Pi Pass').windows[0]!.usedPercent).toBe(70);
+  });
+
+  it('shows pushed Oh My Pi Pass cards from two devices, keeps stale numbers, and drops them after 6 hours', async () => {
+    const {home, state} = tempHome();
+    const now = {value: Date.parse('2026-12-29T00:00:00.000Z')};
+    const t0 = now.value;
+    const pushStore = createUsagePushStore({now: () => now.value});
+    const windows = (usedPercent: number, localCostUsd: number) => [
+      {
+        id: '5h',
+        label: '5h window',
+        usedPercent,
+        resetsAt: t0 + 3600_000,
+        windowMinutes: 300,
+        localCostUsd,
+      },
+    ];
+    pushStore.put({label: 'Atlas', windows: windows(58.5, 12.34)});
+    pushStore.put({label: 'Scout', windows: windows(36.1, 2.5)});
+    const collect = makeCollector({home, state, now, usagePushStore: pushStore});
+
+    const first = await waitForIdle(collect);
+    const cards = first.providers.filter((p) => p.name === 'Oh My Pi Pass');
+    expect(
+      cards.map((p) => ({
+        host: p.hostName,
+        pct: p.windows[0]!.usedPercent,
+        cost: p.windows[0]!.localCostUsd,
+        memoryOnly: p.memoryOnly,
+        updatedAt: p.updatedAt,
+      })),
+    ).toEqual([
+      {host: 'Atlas', pct: 58.5, cost: 12.34, memoryOnly: true, updatedAt: t0},
+      {host: 'Scout', pct: 36.1, cost: 2.5, memoryOnly: true, updatedAt: t0},
+    ]);
+
+    const stateText = readdirSync(state)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => readFileSync(join(state, name), 'utf8'))
+      .join('\n');
+    expect(stateText).not.toContain('Atlas');
+    expect(stateText).not.toContain('Scout');
+    expect(stateText).not.toContain('12.34');
+    expect(stateText).not.toContain('58.5');
+
+    now.value = t0 + 30 * 60_000;
+    const stale = await waitForIdle(collect);
+    const staleCards = stale.providers.filter((p) => p.name === 'Oh My Pi Pass');
+    expect(staleCards.map((p) => p.hostName)).toEqual(['Atlas', 'Scout']);
+    expect(staleCards[0]!.windows[0]!.usedPercent).toBe(58.5);
+    expect(staleCards[0]!.updatedAt).toBe(t0);
+
+    now.value = t0 + 31 * 60_000;
+    pushStore.put({label: 'Scout', windows: windows(40, 3)});
+    now.value = t0 + 6 * 60 * 60_000 + 1;
+    const expired = await waitForIdle(collect);
+    const remaining = expired.providers.filter((p) => p.name === 'Oh My Pi Pass');
+    expect(remaining.map((p) => p.hostName)).toEqual(['Scout']);
+    expect(remaining[0]!.windows[0]!.usedPercent).toBe(40);
+  });
+
+  it('shows the local card and a pushed card together without duplicating the same device', async () => {
+    const {home, state} = tempHome();
+    touchOmpAgentDb(home);
+    const now = {value: Date.parse('2026-12-29T00:00:00.000Z')};
+    const pushStore = createUsagePushStore({now: () => now.value});
+    const windows = (usedPercent: number) => [
+      {id: '5h', label: '5h window', usedPercent, resetsAt: now.value + 3600_000, windowMinutes: 300},
+    ];
+    pushStore.put({label: 'Scout', windows: windows(42)});
+    pushStore.put({label: 'work-laptop', windows: windows(99)});
+    const runOmpCommand: RunOmpCommand = async () => JSON.stringify(ompPassFixture());
+    const collect = makeCollector({home, state, now, runOmpCommand, usagePushStore: pushStore});
+    const snapshot = await waitForIdle(collect);
+    const cards = snapshot.providers.filter((p) => p.name === 'Oh My Pi Pass');
+    expect(cards.map((p) => p.hostName)).toEqual(['work-laptop', 'Scout']);
+    expect(cards[0]!.memoryOnly).toBeUndefined();
+    expect(cards[1]!.memoryOnly).toBe(true);
+    expect(cards[0]!.windows[0]!.usedPercent).toBe(58.5);
+    expect(cards[1]!.windows[0]!.usedPercent).toBe(42);
+  });
+
+  it('builds a push payload with only numbers and device label plus per-window device cost', async () => {
+    const {home, state} = tempHome();
+    touchOmpAgentDb(home);
+    const now = Date.parse('2026-12-28T12:00:00.000Z');
+    const payload = ompPassFixture();
+    payload.reports[0]!.limits[0]!.window.resetsAt = now + 3600_000;
+    payload.reports[0]!.limits[1]!.window.resetsAt = now + 2 * 86400_000;
+    const turn = (id: string, epochMs: number, total: number) => ({
+      type: 'message',
+      id,
+      timestamp: new Date(epochMs).toISOString(),
+      message: {
+        role: 'assistant',
+        provider: 'stencil',
+        model: 'deepseek/deepseek-v4.1-flash',
+        usage: {input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: {total}},
+        stopReason: 'stop',
+      },
+    });
+    const sessionFile = join(home, '.omp', 'agent', 'sessions', 'proj', 's.jsonl');
+    mkdirSync(join(home, '.omp', 'agent', 'sessions', 'proj'), {recursive: true});
+    writeFileSync(
+      sessionFile,
+      `${[turn('s1', now - 3600_000, 2), turn('s2', now - 2 * 86400_000, 0.5)]
+        .map((line) => JSON.stringify(line))
+        .join('\n')}\n`,
+    );
+    const stamp = new Date(now - 60_000);
+    utimesSync(sessionFile, stamp, stamp);
+    const result = await collectOmpPushPayload({
+      label: 'Scout',
+      homeDir: home,
+      stateDir: state,
+      now: () => now,
+      timeZone: 'Asia/Tokyo',
+      runOmpCommand: async () => JSON.stringify(payload),
+      loadOmpModels: async () => ({models: []}),
+    });
+    expect(result).toEqual({
+      label: 'Scout',
+      windows: [
+        {
+          id: '5h',
+          label: '5h window',
+          usedPercent: 58.5,
+          resetsAt: now + 3600_000,
+          windowMinutes: 300,
+          localCostUsd: 2,
+        },
+        {
+          id: '7d',
+          label: 'Weekly',
+          usedPercent: 36.1,
+          resetsAt: now + 2 * 86400_000,
+          windowMinutes: 10080,
+          localCostUsd: 2.5,
+        },
+      ],
+    });
+    const text = JSON.stringify(result);
+    for (const secret of OMP_SECRETS) expect(text).not.toContain(secret);
   });
 });
 

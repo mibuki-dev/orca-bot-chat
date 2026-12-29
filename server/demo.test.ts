@@ -96,6 +96,23 @@ describe('Demo mode', () => {
       );
       expect(inbox.items.some((item: {unread: boolean}) => item.unread)).toBe(true);
 
+      const demoPdfItem = inbox.items.find(
+        (item: {files?: Array<{name: string; url?: string}>}) =>
+          item.files?.some((file) => file.url && /\.pdf$/i.test(file.name)),
+      );
+      expect(demoPdfItem).toBeTruthy();
+      const demoPdfFile = demoPdfItem.files.find(
+        (file: {name: string; url?: string}) => file.url && /\.pdf$/i.test(file.name),
+      );
+      const demoPdfRes = await fetch(new URL(demoPdfFile.url, `${base}/`).toString());
+      expect(demoPdfRes.status).toBe(200);
+      expect(demoPdfRes.headers.get('content-type')).toBe('application/pdf');
+      expect(demoPdfRes.headers.get('content-disposition')).toMatch(/^inline;/);
+      expect(demoPdfRes.headers.get('x-content-type-options')).toBe('nosniff');
+      const demoPdfBytes = Buffer.from(await demoPdfRes.arrayBuffer());
+      expect(demoPdfBytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+      expect(demoPdfBytes.length).toBe(demoPdfFile.size);
+
       const post = (path: string, body: unknown) =>
         fetch(`${base}${path}`, {
           method: 'POST',
@@ -230,6 +247,35 @@ describe('Demo mode', () => {
       expect(usage.ok).toBe(true);
       expect(usage.dailyUsage.days).toHaveLength(28);
       expect(usage.providers.length).toBeGreaterThanOrEqual(3);
+
+      const scheduleRes = await fetch(`${base}/api/schedule`);
+      expect(scheduleRes.status).toBe(200);
+      expect(scheduleRes.headers.get('cache-control')).toContain('no-store');
+      const schedule = await scheduleRes.json();
+      expect(schedule.ok).toBe(true);
+      expect(schedule.mode).toBe('demo');
+      expect(schedule.running.length).toBeGreaterThan(0);
+      expect(schedule.once.length).toBeGreaterThan(0);
+      expect(schedule.recurring.length).toBeGreaterThan(0);
+      expect(Object.keys(schedule.bots).sort()).toEqual(['Atlas', 'Nova', 'Scout']);
+      expect(schedule.bots.Atlas.avatarUrl).toBe('./api/bots/Atlas/avatar?rev=1');
+      expect(schedule.bots.Scout.avatarUrl).toBeUndefined();
+      const demoAvatarRes = await fetch(
+        new URL(schedule.bots.Atlas.avatarUrl, `${base}/`).toString(),
+      );
+      expect(demoAvatarRes.status).toBe(200);
+      expect(demoAvatarRes.headers.get('content-type')).toBe('image/png');
+      const scheduleTarget = schedule.once[1];
+      const scheduleEdit = await post('/api/schedule/update', {
+        hostId: scheduleTarget.hostId,
+        id: scheduleTarget.id,
+        enabled: false,
+      });
+      expect(scheduleEdit.status).toBe(200);
+      const scheduleAfterEdit = await (await fetch(`${base}/api/schedule`)).json();
+      expect(
+        scheduleAfterEdit.once.find((row: {id: string}) => row.id === scheduleTarget.id)?.enabled,
+      ).toBe(false);
       const providerNames = new Set(usage.providers.map((provider: {name: string}) => provider.name));
       for (const day of usage.dailyUsage.days) {
         for (const name of Object.keys(day.byProvider)) {
@@ -437,6 +483,11 @@ describe('Demo mode', () => {
         japanese,
       );
 
+      const enSchedule = await (await fetch(`${base}/api/schedule?lang=en`)).json();
+      expect(JSON.stringify(enSchedule)).not.toMatch(japanese);
+      const jaSchedule = await (await fetch(`${base}/api/schedule?lang=ja`)).json();
+      expect(JSON.stringify(jaSchedule)).toMatch(japanese);
+
       const sentRes = await fetch(
         `${base}/api/chats/${encodeURIComponent(atlas.homeChat.sessionId)}/send`,
         {
@@ -515,6 +566,7 @@ describe('Demo mode', () => {
         hostId: 'local',
         orcaBotId: 'bot-atlas',
         text: 'Bring a power bank too',
+        clientOperationId: 'op-demo-queued',
       });
       expect(sentRes.status).toBe(200);
       const afterSend = await (await fetch(threadUrl)).json();
@@ -523,6 +575,12 @@ describe('Demo mode', () => {
       );
       expect(queuedAfterSend).toHaveLength(3);
       expect(queuedAfterSend[2]?.text).toBe('Bring a power bank too');
+      expect(afterSend.submissions).toContainEqual({
+        clientMessageId: 'op-demo-queued',
+        dispatchState: 'pending',
+        providerItemId: null,
+        queuedMessageId: queuedAfterSend[2]?.queuedMessageId,
+      });
 
       const secondId = queuedAfterSend[1].queuedMessageId;
       const sendQueuedRes = await post(
@@ -544,6 +602,29 @@ describe('Demo mode', () => {
         afterQueuedSend.entries.some(
           (entry: {queued?: boolean; role?: string; text?: string}) =>
             !entry.queued && entry.role === 'user' && entry.text === 'Note the return bus times',
+        ),
+      ).toBe(true);
+
+      const newQueuedId = queuedAfterSend[2].queuedMessageId;
+      const sendNewRes = await post(
+        `/api/chats/${encodeURIComponent(gear.sessionId)}/queued-message-send`,
+        {hostId: 'local', orcaBotId: 'bot-atlas', messageId: newQueuedId},
+      );
+      expect(sendNewRes.status).toBe(200);
+      const afterNewSend = await (await fetch(threadUrl)).json();
+      const accepted = afterNewSend.submissions.find(
+        (sub: {clientMessageId?: string}) => sub.clientMessageId === 'op-demo-queued',
+      );
+      expect(accepted?.dispatchState).toBe('accepted');
+      expect(accepted?.queuedMessageId).toBe(newQueuedId);
+      expect(accepted?.providerItemId).toMatch(/^claude:demo-atlas-gear:/);
+      expect(accepted?.providerItemId).not.toBe('orca:op-demo-queued');
+      expect(
+        afterNewSend.entries.some(
+          (entry: {id?: string; queued?: boolean; text?: string}) =>
+            entry.id === 'orca:op-demo-queued' &&
+            !entry.queued &&
+            entry.text === 'Bring a power bank too',
         ),
       ).toBe(true);
     } finally {

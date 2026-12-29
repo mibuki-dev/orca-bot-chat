@@ -570,3 +570,215 @@ describe('Orca pairing command', () => {
     expect(parseCliArgs([], {})).toMatchObject({pair: false});
   });
 });
+
+describe('CLI usage push', () => {
+  const nowMs = Date.parse('2026-12-29T00:00:00.000Z');
+
+  function ompFixture() {
+    return {
+      generatedAt: nowMs,
+      reports: [
+        {
+          provider: 'stencil',
+          fetchedAt: nowMs,
+          limits: [
+            {
+              id: 'stencil:5h',
+              label: 'omp pass',
+              scope: {provider: 'stencil', windowId: '5h', shared: true},
+              window: {
+                id: '5h',
+                label: '5 Hour',
+                durationMs: 18_000_000,
+                resetsAt: nowMs + 3600_000,
+              },
+              amount: {usedFraction: 0.5849},
+            },
+            {
+              id: 'stencil:7d',
+              label: 'omp pass',
+              scope: {provider: 'stencil', windowId: '7d', shared: true},
+              window: {
+                id: '7d',
+                label: 'Weekly',
+                durationMs: 604_800_000,
+                resetsAt: nowMs + 2 * 86400_000,
+              },
+              amount: {usedFraction: 0.3606},
+            },
+          ],
+          metadata: {
+            endpoint: 'https://cloud.stencil.so/v1/usage',
+            email: 'owner-secret@example.com',
+            accountId: 'acct-secret-account',
+            workspaceId: 'secret-folder-name',
+            subscriptionPlan: 'Core Contract',
+          },
+        },
+      ],
+    };
+  }
+
+  function pushOptions(home: string, overrides: Record<string, unknown> = {}) {
+    return {
+      home,
+      env: {ORCA_BOT_CHAT_STATE: join(home, '.local', 'state', 'orca-bot-chat')},
+      runOmpCommand: async () => JSON.stringify(ompFixture()),
+      loadOmpModels: async () => ({models: []}),
+      now: () => nowMs,
+      ...overrides,
+    };
+  }
+
+  it('parses usage push options and requires --to', () => {
+    const parsed = parseCliArgs(
+      ['usage', 'push', '--to', 'https://example.ts.net:9900', '--label', 'Scout', '--dry-run'],
+      {},
+    );
+    expect(parsed).toMatchObject({
+      usagePush: true,
+      to: 'https://example.ts.net:9900',
+      label: 'Scout',
+      dryRun: true,
+    });
+    expect(() => parseCliArgs(['usage', 'push', '--label', 'Scout'], {})).toThrow(/--to/);
+    expect(() => parseCliArgs(['usage', 'push', '--to', 'https://example.ts.net:9900', '--bogus'], {})).toThrow();
+  });
+
+  it('prints only the payload in dry-run and never sends omp metadata', async () => {
+    const home = makeTempDir('orca-cli-push-dry-');
+    const out = capture();
+    const err = capture();
+    let fetchCalls = 0;
+    const result = await startCli(
+      [
+        'usage',
+        'push',
+        '--to',
+        'https://example.ts.net:9900',
+        '--label',
+        'Scout',
+        '--dry-run',
+      ],
+      pushOptions(home, {
+        stdout: out.stream,
+        stderr: err.stream,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error('dry-run must not send');
+        },
+      }),
+    );
+    expect(result.code).toBe(0);
+    expect(fetchCalls).toBe(0);
+    expect(err.read()).toBe('');
+    const text = out.read();
+    const payload = JSON.parse(text);
+    expect(payload.label).toBe('Scout');
+    expect(Object.keys(payload).sort()).toEqual(['label', 'windows']);
+    expect(payload.windows).toEqual([
+      {
+        id: '5h',
+        label: '5h window',
+        usedPercent: 58.5,
+        resetsAt: nowMs + 3600_000,
+        windowMinutes: 300,
+        localCostUsd: 0,
+      },
+      {
+        id: '7d',
+        label: 'Weekly',
+        usedPercent: 36.1,
+        resetsAt: nowMs + 2 * 86400_000,
+        windowMinutes: 10080,
+        localCostUsd: 0,
+      },
+    ]);
+    for (const secret of [
+      'owner-secret@example.com',
+      'acct-secret-account',
+      'secret-folder-name',
+      'Core Contract',
+      'cloud.stencil.so',
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it('posts the payload to /api/usage/push with the screen origin', async () => {
+    const home = makeTempDir('orca-cli-push-send-');
+    const out = capture();
+    const err = capture();
+    const requests: Array<{
+      url: string;
+      headers: Record<string, string>;
+      body: string;
+    }> = [];
+    const result = await startCli(
+      [
+        'usage',
+        'push',
+        '--to',
+        'https://example.ts.net:9900/',
+        '--label',
+        'Scout',
+      ],
+      pushOptions(home, {
+        stdout: out.stream,
+        stderr: err.stream,
+        fetchImpl: async (input: unknown, init?: RequestInit) => {
+          requests.push({
+            url: String(input),
+            headers: (init?.headers ?? {}) as Record<string, string>,
+            body: String(init?.body ?? ''),
+          });
+          return new Response(JSON.stringify({ok: true}), {
+            status: 200,
+            headers: {'content-type': 'application/json'},
+          });
+        },
+      }),
+    );
+    expect(result.code).toBe(0);
+    expect(err.read()).toBe('');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe('https://example.ts.net:9900/api/usage/push');
+    expect(requests[0]!.headers).toMatchObject({
+      'content-type': 'application/json',
+      origin: 'https://example.ts.net:9900',
+    });
+    const body = JSON.parse(requests[0]!.body);
+    expect(body.label).toBe('Scout');
+    expect(body.windows).toHaveLength(2);
+    expect(Object.keys(body).sort()).toEqual(['label', 'windows']);
+    expect(Object.keys(body.windows[0]).sort()).toEqual([
+      'id',
+      'label',
+      'localCostUsd',
+      'resetsAt',
+      'usedPercent',
+      'windowMinutes',
+    ]);
+  });
+
+  it('returns a failure when the screen rejects the push', async () => {
+    const home = makeTempDir('orca-cli-push-fail-');
+    const out = capture();
+    const err = capture();
+    const result = await startCli(
+      ['usage', 'push', '--to', 'https://example.ts.net:9900', '--label', 'Scout'],
+      pushOptions(home, {
+        stdout: out.stream,
+        stderr: err.stream,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ok: false, error: 'Invalid usage push payload'}), {
+            status: 400,
+            headers: {'content-type': 'application/json'},
+          }),
+      }),
+    );
+    expect(result.code).toBe(1);
+    expect(out.read()).toBe('');
+    expect(err.read()).toContain('400');
+  });
+});

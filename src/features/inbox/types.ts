@@ -34,6 +34,14 @@ export type ItemAttachmentImage = {
   url: string;
 };
 
+export type ItemAttachmentFile = {
+  name: string;
+  url?: string;
+  size?: number;
+  missing?: boolean;
+  unavailable?: boolean;
+};
+
 export type InboxItemStatus = 'needs_you' | 'answered';
 
 export type InboxItem = {
@@ -56,6 +64,7 @@ export type InboxItem = {
   options: readonly QuickOption[];
   links: readonly ActionLink[];
   images?: readonly ItemAttachmentImage[];
+  files?: readonly ItemAttachmentFile[];
   updatedAtMinutesAgo: number;
   updatedLabel: string;
   unread: boolean;

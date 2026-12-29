@@ -94,7 +94,11 @@ Limits:
 
 The usage view reads API keys from other tools' config files and sends each key only to that provider's usage API. Keys and emails are stripped before the response reaches the browser.
 
-State files live in the state folder. `orca-bot-chat` uses `~/.local/state/orca-bot-chat`. Set `ORCA_BOT_CHAT_STATE` to use another folder. To override a provider's plan name or `creditsLimitUsd` when its API does not return them, set `plans` in `~/.config/orca-bot-chat/usage.json`.
+State files live in the state folder. `orca-bot-chat` uses `~/.local/state/orca-bot-chat`. Set `ORCA_BOT_CHAT_STATE` to use another folder. To override a provider's plan name or `creditsLimitUsd` when its API does not return them, set `plans` in `~/.config/orca-bot-chat/usage.json`. To attribute Claude Code usage whose model name is shared by several companies, map recorded `requestedModel` names to provider names under `modelCompanies` in the same file (for example `{"deepseek-v4.1-flash-1214": "OpenKodo"}`).
+
+To show another computer's Oh My Pi Pass card, run this there every 5 minutes (only numbers and the device label are sent, and the receiver keeps them in memory):
+    node cli.mjs usage push --to <screen URL> --label <device name>
+    */5 * * * * node /path/to/cli.mjs usage push --to <screen URL> --label <device name>
 
 | What it reads | What for | Where it goes |
 |---|---|---|

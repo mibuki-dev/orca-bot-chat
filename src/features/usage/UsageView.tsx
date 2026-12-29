@@ -11,6 +11,7 @@ import {
   formatShortDate,
   localizeNoteLabel,
   localizePlanLabel,
+  localizeProviderName,
   localizeWindowLabel,
   useI18n,
   withLocaleParam,
@@ -48,6 +49,7 @@ export type ProviderUsageItem = {
   updatedAt?: number | null;
   pending?: boolean;
   memoryOnly?: boolean;
+  pushed?: boolean;
 };
 
 export type DailySpendDay = {
@@ -725,11 +727,7 @@ export function UsageView({isActive, boardCommandsRef, onOpenSettings}: UsageVie
                           {activeDayProviders.map(([provName, usd]) => (
                             <li key={provName} className="grass-breakdown-row">
                               <span className="grass-breakdown-name">
-                                {provName === 'Unclassified'
-                                  ? t('unclassifiedProvider')
-                                  : provName === 'Other models'
-                                    ? t('otherModelsProvider')
-                                    : provName}
+                                {localizeProviderName(provName, locale)}
                               </span>
                               <span className="grass-breakdown-usd tabular">${usd.toFixed(2)}</span>
                             </li>
@@ -786,7 +784,9 @@ export function UsageView({isActive, boardCommandsRef, onOpenSettings}: UsageVie
                                 )}
                                 {showAge && (
                                   <span className="usage-host-caption tabular">
-                                    {t('usageUpdatedMinsAgo', {m: Math.floor(ageMs / 60_000)})}
+                                    {prov.pushed
+                                      ? t('usagePushedMinsAgo', {m: Math.floor(ageMs / 60_000)})
+                                      : t('usageUpdatedMinsAgo', {m: Math.floor(ageMs / 60_000)})}
                                   </span>
                                 )}
                               </div>

@@ -29,8 +29,22 @@ import {
   resolveLocale,
   testNotificationTexts,
 } from './messages.mjs';
-import { OrcaMultiHostClient, stripOrcaSystemEnvelope } from './orcaRpc.mjs';
+import {
+  defaultItemAttachmentsRoot,
+  isSafeRemoteItemAttachmentPath,
+  OrcaMultiHostClient,
+  resolveLocalItemAttachment,
+  stripOrcaSystemEnvelope,
+} from './orcaRpc.mjs';
 import { createUsageCollector } from './providerUsage.mjs';
+import { parseScheduleTarget, parseScheduleUpdate } from './schedule.mjs';
+import {
+  USAGE_PUSH_MAX_BYTES,
+  USAGE_PUSH_RATE_LIMIT,
+  USAGE_PUSH_RATE_WINDOW_MS,
+  createUsagePushStore,
+  validateUsagePushPayload,
+} from './usagePush.mjs';
 import {
   generateVapidKeyPair,
   loadVapidKeyPair,
@@ -82,6 +96,22 @@ const MIME_TYPES = {
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
 };
+
+function encodeRfc5987(value) {
+  let out = '';
+  for (const byte of Buffer.from(String(value), 'utf8')) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9!#$&+\-.^_`|~]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+
+function attachmentContentDisposition(disposition, fileName) {
+  const name = String(fileName || 'attachment').replace(/[\r\n]/g, ' ').trim() || 'attachment';
+  const fallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'attachment';
+  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeRfc5987(name)}`;
+}
 
 const CSP =
   "default-src 'self'; img-src 'self' data: blob:; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' blob: data:; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'";
@@ -215,23 +245,30 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
     let total = 0;
+    let failed = false;
     req.on('data', (chunk) => {
+      if (failed) return;
       total += chunk.length;
       if (total > maxBytes) {
-        rejectBody(new Error('Request is too large'));
-        req.destroy();
+        failed = true;
+        const error = new Error('Request is too large');
+        error.code = 'too_large';
+        rejectBody(error);
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (failed) return;
       try {
         resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
         rejectBody(new Error('The request body is not valid JSON'));
       }
     });
-    req.on('error', rejectBody);
+    req.on('error', (err) => {
+      if (!failed) rejectBody(err);
+    });
   });
 }
 
@@ -889,14 +926,23 @@ function isAgentOrSystemUserMessage(body, rawText) {
   return /^\s*────\s*From:/m.test(t) || /^\s*\[Orca event:/m.test(t);
 }
 
-function extractFileAttachmentLines(rawText, registerAttachmentPath) {
+function extractFileAttachmentLines(
+  rawText,
+  registerAttachmentPath,
+  {includeFileUrls = false} = {},
+) {
   const files = [];
   const inlineImages = [];
   const keptLines = [];
   for (const line of String(rawText || '').split('\n')) {
     const m = line.trim().match(/^\[(?:Attachment|\u6DFB\u4ED8\u30D5\u30A1\u30A4\u30EB):\s*(.+?)\s*\(([^()]+)\)\]$/);
     if (m && m[1]) {
-      files.push({ name: m[1].trim() });
+      const filePath = m[2]?.trim();
+      const fileUrl =
+        includeFileUrls && filePath && typeof registerAttachmentPath === 'function'
+          ? registerAttachmentPath(filePath)
+          : '';
+      files.push({name: m[1].trim(), ...(fileUrl ? {url: fileUrl} : {})});
       continue;
     }
     const imgM = line.trim().match(/^\[Attachment:\s*image\/[a-zA-Z0-9.+_-]+\s*\(([^()]+)\)\]$/i);
@@ -1133,18 +1179,32 @@ export function normalizeChatThreadItems(
       const { textWithoutFiles, files, inlineImages } = extractFileAttachmentLines(
         rawCleaned,
         registerAttachmentPath,
+        {includeFileUrls: true},
       );
       const finalUserText = rewriteLocalMarkdownImages(textWithoutFiles, registerAttachmentPath);
       const allUserImages = [...images, ...inlineImages];
       if (!finalUserText && allUserImages.length === 0 && files.length === 0) return;
       const queuedMessageId =
         typeof qm.messageId === 'string' && qm.messageId.trim() ? qm.messageId.trim() : undefined;
+      const rawReturned = qm.returnedReason ?? qm.returnedRejection;
+      const returnedReason =
+        typeof rawReturned === 'string'
+          ? rawReturned
+          : rawReturned && typeof rawReturned === 'object'
+            ? typeof rawReturned.message === 'string'
+              ? rawReturned.message
+              : typeof rawReturned.code === 'string'
+                ? rawReturned.code
+                : ''
+            : '';
       entries.push({
         id: `queued-${String(qm.messageId || idx)}`,
         ...(queuedMessageId ? { queuedMessageId } : {}),
         kind: 'message',
         role: 'user',
         queued: true,
+        ...(typeof qm.state === 'string' && qm.state ? { queuedState: qm.state } : {}),
+        ...(returnedReason ? { returnedReason } : {}),
         text: finalUserText,
         visuals: [],
         ...(allUserImages.length > 0 ? { images: allUserImages } : {}),
@@ -1352,16 +1412,20 @@ export function createInboxHttpServer({
   expectedUserVersion = 8,
   pushSender,
   usageCollector,
+  usagePushStore,
   linkIconLoader,
   pushCoordinator,
   deferredStore,
   vapidKeyFile,
+  attachmentsRootDir,
   demo = false,
   log = (line) => console.log(line),
 }) {
   const resolvedDist = realpathSync(resolve(distDir));
   const resolvedStateDir = resolve(stateDir || join(homedir(), '.local', 'state', 'orca-bot-chat'));
+  const itemAttachmentsRoot = attachmentsRootDir || defaultItemAttachmentsRoot();
   let latestImagePaths = new Map();
+  let latestFilePaths = new Map();
   let latestAvatarPaths = new Map();
   let latestRemoteAvatars = new Map();
   const knownBotNames = new Set();
@@ -1510,10 +1574,16 @@ export function createInboxHttpServer({
       loadDeferredMap,
       vapidKeyFile,
     });
+  const resolvedPushStore = usagePushStore || createUsagePushStore();
+  const usagePushTimes = [];
   const collectUsage =
     typeof usageCollector === 'function'
       ? usageCollector
-      : createUsageCollector({ rpcClient, stateDir: resolvedStateDir });
+      : createUsageCollector({
+          rpcClient,
+          stateDir: resolvedStateDir,
+          usagePushStore: resolvedPushStore,
+        });
 
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1604,6 +1674,7 @@ export function createInboxHttpServer({
           failedBots = [],
           offlineHosts = [],
           imagePathsByUid,
+          filePathsByUid,
           avatarPathsByBot,
           remoteAvatarBots,
         } = await rpcClient.fetchAllInbox(undefined, {
@@ -1611,6 +1682,7 @@ export function createInboxHttpServer({
           locale,
         });
         latestImagePaths = imagePathsByUid;
+        latestFilePaths = filePathsByUid instanceof Map ? filePathsByUid : new Map();
         mergeHydratedAvatars({ bots, avatarPathsByBot, remoteAvatarBots });
 
         const deferredMap = loadDeferredMap();
@@ -1802,6 +1874,59 @@ export function createInboxHttpServer({
         res.statusCode = 200;
         if (entry.hostId) res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Type', type);
+        res.setHeader('Content-Length', String(data.length));
+        res.end(method === 'HEAD' ? undefined : data);
+      } catch {
+        res.statusCode = 404;
+        res.end();
+      }
+      return;
+    }
+
+    const fileMatch = url.pathname.match(/^\/api\/items\/([^/]+)\/files\/(\d+)$/);
+    if (fileMatch && (method === 'GET' || method === 'HEAD')) {
+      const uid = decodeURIComponent(fileMatch[1]);
+      const idx = Number.parseInt(fileMatch[2], 10);
+      const list = latestFilePaths.get(uid);
+      const entry = Array.isArray(list) ? list[idx] : null;
+      if (!entry) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      try {
+        let data;
+        let name = typeof entry.name === 'string' && entry.name ? entry.name : 'attachment';
+        if (entry.hostId) {
+          if (!isSafeRemoteItemAttachmentPath(entry.path)) {
+            throw new Error('Unsafe attachment path');
+          }
+          if (typeof rpcClient.readRemoteItemFile !== 'function') {
+            throw new Error('Could not load the attachment');
+          }
+          const result = await rpcClient.readRemoteItemFile({
+            hostId: entry.hostId,
+            path: entry.path,
+          });
+          if (!Buffer.isBuffer(result?.data)) throw new Error('Could not load the attachment');
+          data = result.data;
+          res.setHeader('Cache-Control', 'no-store');
+        } else if (Buffer.isBuffer(entry.bytes)) {
+          data = entry.bytes;
+        } else {
+          const resolved = resolveLocalItemAttachment(entry.path, itemAttachmentsRoot);
+          if (!resolved?.path) throw new Error('Attachment not found');
+          data = readFileSync(resolved.path);
+          if (!entry.name) name = resolved.name;
+        }
+        const isPdf = /\.pdf$/i.test(name);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', isPdf ? 'application/pdf' : 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          attachmentContentDisposition(isPdf ? 'inline' : 'attachment', name),
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Length', String(data.length));
         res.end(method === 'HEAD' ? undefined : data);
       } catch {
@@ -2223,16 +2348,20 @@ export function createInboxHttpServer({
       try {
         const sessionId = decodeURIComponent(chatThreadMatch[1]);
         const hostId = url.searchParams.get('host') || 'local';
+        const olderCursor = url.searchParams.get('older') || '';
+        const prefetch = url.searchParams.get('prefetch') === '1';
+        const isOlder = Boolean(olderCursor);
         const thread = await rpcClient.fetchChatThread({
           hostId,
           sessionId,
-          limit: 160,
+          limit: 100,
+          ...(isOlder ? {before: olderCursor} : {}),
           locale,
         });
         const entries = Array.isArray(thread.entries)
           ? thread.entries
           : normalizeChatThreadItems(thread.rawItems, {
-              queuedMessages: thread.queuedMessages,
+              queuedMessages: isOlder ? undefined : thread.queuedMessages,
               registerAttachmentPath: (filePath) =>
                 registerChatAttachment(hostId, thread.sessionId || sessionId, filePath),
             });
@@ -2244,12 +2373,14 @@ export function createInboxHttpServer({
           thread.acknowledgedAt > 0
             ? thread.acknowledgedAt
             : 0;
-        const firstUnreadEntryId = computeFirstUnreadEntryId(
-          entries,
-          lastSeenEntryByChat.get(seenKey) ?? null,
-          url.searchParams.get('unread') === '1',
-          acknowledgedAt,
-        );
+        const firstUnreadEntryId = isOlder
+          ? null
+          : computeFirstUnreadEntryId(
+              entries,
+              lastSeenEntryByChat.get(seenKey) ?? null,
+              url.searchParams.get('unread') === '1',
+              acknowledgedAt,
+            );
         const submissions = Array.isArray(thread.submissions)
           ? thread.submissions
               .filter(
@@ -2264,13 +2395,21 @@ export function createInboxHttpServer({
                   typeof entry.providerItemId === 'string' && entry.providerItemId
                     ? entry.providerItemId
                     : null,
+                ...(typeof entry.queuedMessageId === 'string' && entry.queuedMessageId
+                  ? {queuedMessageId: entry.queuedMessageId}
+                  : {}),
+                ...(typeof entry.reason === 'string' && entry.reason
+                  ? {reason: entry.reason}
+                  : {}),
               }))
           : [];
-        const tailEntryId = entries.length > 0 ? entries[entries.length - 1]?.id : null;
-        if (typeof tailEntryId === 'string' && tailEntryId) {
-          lastSeenEntryByChat.set(seenKey, tailEntryId);
-        } else if (entries.length === 0) {
-          lastSeenEntryByChat.delete(seenKey);
+        if (!isOlder && !prefetch) {
+          const tailEntryId = entries.length > 0 ? entries[entries.length - 1]?.id : null;
+          if (typeof tailEntryId === 'string' && tailEntryId) {
+            lastSeenEntryByChat.set(seenKey, tailEntryId);
+          } else if (entries.length === 0) {
+            lastSeenEntryByChat.delete(seenKey);
+          }
         }
         return sendJson(res, 200, {
           ok: true,
@@ -2281,6 +2420,11 @@ export function createInboxHttpServer({
           entries,
           submissions,
           firstUnreadEntryId,
+          hasOlder: Boolean(thread.hasOlder),
+          olderCursor:
+            typeof thread.olderCursor === 'string' && thread.olderCursor
+              ? thread.olderCursor
+              : null,
         });
       } catch (err) {
         return sendJson(res, 502, {
@@ -2288,6 +2432,220 @@ export function createInboxHttpServer({
           error: err instanceof Error ? err.message : 'Could not load the thread',
         });
       }
+    }
+
+    if (url.pathname === '/api/schedule' && method === 'GET') {
+      const base = {
+        ok: true,
+        mode: demo ? 'demo' : 'live',
+        ...(demo ? { demo: true } : {}),
+      };
+      try {
+        if (rpcClient.needsPairing?.()) {
+          return sendJson(res, 200, {
+            ...base,
+            needsPairing: true,
+            updatedAt: Date.now(),
+            running: [],
+            once: [],
+            recurring: [],
+            finished: [],
+            bots: {},
+            offlineHosts: [],
+          });
+        }
+        if (typeof rpcClient.fetchSchedule !== 'function') {
+          return sendJson(res, 200, {
+            ...base,
+            updatedAt: Date.now(),
+            running: [],
+            once: [],
+            recurring: [],
+            finished: [],
+            bots: {},
+            offlineHosts: [],
+          });
+        }
+        const schedule = await rpcClient.fetchSchedule({
+          fresh: url.searchParams.get('fresh') === '1',
+          locale,
+        });
+        mergeHydratedAvatars({
+          bots: schedule?.bots,
+          avatarPathsByBot: schedule?.avatarPathsByBot,
+          remoteAvatarBots: schedule?.remoteAvatarBots,
+        });
+        return sendJson(res, 200, {
+          ...base,
+          updatedAt: Date.now(),
+          running: Array.isArray(schedule?.running) ? schedule.running : [],
+          once: Array.isArray(schedule?.once) ? schedule.once : [],
+          recurring: Array.isArray(schedule?.recurring) ? schedule.recurring : [],
+          finished: Array.isArray(schedule?.finished) ? schedule.finished : [],
+          bots: schedule?.bots && typeof schedule.bots === 'object' ? schedule.bots : {},
+          offlineHosts: Array.isArray(schedule?.offlineHosts) ? schedule.offlineHosts : [],
+        });
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not load the schedule',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/schedule/finished' && method === 'GET') {
+      try {
+        if (
+          rpcClient.needsPairing?.() ||
+          typeof rpcClient.fetchScheduleFinished !== 'function'
+        ) {
+          return sendJson(res, 200, {ok: true, finished: [], offlineHosts: []});
+        }
+        const finished = await rpcClient.fetchScheduleFinished({locale});
+        return sendJson(res, 200, {
+          ok: true,
+          finished: Array.isArray(finished?.finished) ? finished.finished : [],
+          offlineHosts: Array.isArray(finished?.offlineHosts) ? finished.offlineHosts : [],
+        });
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not load finished tasks',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/schedule/item' && method === 'GET') {
+      const hasHostId = url.searchParams.has('hostId');
+      const parsed = parseScheduleTarget({
+        id: url.searchParams.get('id') ?? undefined,
+        ...(hasHostId ? {hostId: url.searchParams.get('hostId')} : {}),
+      });
+      if (!parsed.ok) return sendJson(res, 400, {ok: false, error: parsed.error});
+      try {
+        if (typeof rpcClient.fetchScheduleItemDetail !== 'function') {
+          return sendJson(res, 404, {ok: false, error: 'Task not found'});
+        }
+        const item = await rpcClient.fetchScheduleItemDetail({
+          hostId: parsed.value.hostId,
+          id: parsed.value.id,
+          locale,
+        });
+        if (!item) return sendJson(res, 404, {ok: false, error: 'Task not found'});
+        return sendJson(res, 200, {ok: true, item});
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not load the task details',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/schedule/update' && method === 'POST') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'The request body is not valid JSON',
+        });
+      }
+      const parsed = parseScheduleUpdate(body);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.error });
+      try {
+        if (typeof rpcClient.updateScheduleAutomation !== 'function') {
+          throw new Error('Could not update the schedule');
+        }
+        await rpcClient.updateScheduleAutomation(parsed.value);
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not update the schedule',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/schedule/run' && method === 'POST') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'The request body is not valid JSON',
+        });
+      }
+      const parsed = parseScheduleTarget(body);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.error });
+      try {
+        if (typeof rpcClient.runScheduleAutomation !== 'function') {
+          throw new Error('Could not run the schedule now');
+        }
+        await rpcClient.runScheduleAutomation(parsed.value);
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not run the schedule now',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/schedule/remove' && method === 'POST') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'The request body is not valid JSON',
+        });
+      }
+      const parsed = parseScheduleTarget(body);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.error });
+      try {
+        if (typeof rpcClient.removeScheduleAutomation !== 'function') {
+          throw new Error('Could not remove the schedule');
+        }
+        const result = await rpcClient.removeScheduleAutomation(parsed.value);
+        return sendJson(res, 200, { ok: true, removed: result?.removed !== false });
+      } catch (err) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not remove the schedule',
+        });
+      }
+    }
+
+    if (url.pathname === '/api/usage/push' && method === 'POST') {
+      const nowMs = Date.now();
+      while (
+        usagePushTimes.length > 0 &&
+        usagePushTimes[0] <= nowMs - USAGE_PUSH_RATE_WINDOW_MS
+      ) {
+        usagePushTimes.shift();
+      }
+      if (usagePushTimes.length >= USAGE_PUSH_RATE_LIMIT) {
+        res.setHeader('Retry-After', '60');
+        return sendJson(res, 429, { ok: false, error: 'Too many usage pushes' });
+      }
+      usagePushTimes.push(nowMs);
+      let body;
+      try {
+        body = await readJsonBody(req, USAGE_PUSH_MAX_BYTES);
+      } catch (err) {
+        const tooLarge = err && err.code === 'too_large';
+        return sendJson(res, tooLarge ? 413 : 400, {
+          ok: false,
+          error: tooLarge ? 'Request is too large' : 'The request body is not valid JSON',
+        });
+      }
+      const parsed = validateUsagePushPayload(body);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.error });
+      const saved = resolvedPushStore.put(parsed.value);
+      return sendJson(res, 200, { ok: true, receivedAt: saved.receivedAt });
     }
 
     if (url.pathname === '/api/usage' && method === 'GET') {
@@ -2312,6 +2670,7 @@ export function createInboxHttpServer({
             email: _email,
             apiKey: _key,
             accountId: _accountId,
+            accountFingerprint: _accountFingerprint,
             workspaceId: _workspaceId,
             orgId: _orgId,
             ...rest

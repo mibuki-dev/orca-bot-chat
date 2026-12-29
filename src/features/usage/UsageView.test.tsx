@@ -243,25 +243,33 @@ describe('usage "Include in total" switch', () => {
     expect(JSON.parse(window.localStorage.getItem(EXCLUDED_PROVIDERS_KEY) ?? 'null')).toEqual([]);
   });
 
-  it('shows amounts from unknown companies as unclassified in the breakdown', async () => {
+  it('shows unknown-company model names in Japanese in the breakdown', async () => {
     stubUsage(
       usagePayload([makeProvider({id: 'nova-local', name: 'Nova', hostName: 'local'})], {
-        todayUsd: 15,
+        todayUsd: 17,
         yesterdayUsd: 0,
-        total28dUsd: 15,
-        days: [{date: '2026-12-26', totalUsd: 15, byProvider: {Nova: 5, Unclassified: 10}}],
+        total28dUsd: 17,
+        days: [
+          {
+            date: '2026-12-26',
+            totalUsd: 17,
+            byProvider: {Nova: 5, 'DeepSeek V4.1 Flash (company unknown)': 10, 'Other models': 2},
+          },
+        ],
       }),
     );
 
     renderUsage();
     await screen.findByRole('article', {name: 'Nova'});
     const breakdown = screen.getByRole('list');
-    expect(within(breakdown).getByText('未分類')).toBeTruthy();
+    expect(within(breakdown).getByText('DeepSeek V4.1 Flash（会社は不明）')).toBeTruthy();
+    expect(within(breakdown).getByText('ほかのモデル')).toBeTruthy();
+    expect(within(breakdown).queryByText('未分類')).toBeNull();
     expect(within(breakdown).getByText('$10.00')).toBeTruthy();
-    expect(kpiValue('今日')).toContain('$15.00');
+    expect(kpiValue('今日')).toContain('$17.00');
   });
 
-  it('in English shows Unclassified and the local estimate note in English', async () => {
+  it('in English shows the unknown-company suffix and the local estimate note in English', async () => {
     window.history.replaceState({}, '', '/?lang=en');
     stubUsage(
       usagePayload(
@@ -274,10 +282,16 @@ describe('usage "Include in total" switch', () => {
           }),
         ],
         {
-          todayUsd: 5,
+          todayUsd: 4,
           yesterdayUsd: 0,
-          total28dUsd: 5,
-          days: [{date: '2026-12-26', totalUsd: 5, byProvider: {Unclassified: 3, 'Other models': 2}}],
+          total28dUsd: 4,
+          days: [
+            {
+              date: '2026-12-26',
+              totalUsd: 4,
+              byProvider: {'DeepSeek V4.1 Flash (company unknown)': 3, 'Other models': 1},
+            },
+          ],
         },
       ),
     );
@@ -291,28 +305,9 @@ describe('usage "Include in total" switch', () => {
     expect(within(card).getByText('Estimated from local execution logs')).toBeTruthy();
     expect(within(card).queryByText(/ローカル実行ログ/)).toBeNull();
     const breakdown = screen.getByRole('list');
-    expect(within(breakdown).getByText('Unclassified')).toBeTruthy();
+    expect(within(breakdown).getByText('DeepSeek V4.1 Flash (company unknown)')).toBeTruthy();
     expect(within(breakdown).getByText('Other models')).toBeTruthy();
-    expect(within(breakdown).queryByText('未分類')).toBeNull();
-    expect(within(breakdown).queryByText('ほかのモデル')).toBeNull();
-  });
-
-  it('shows unknown model names in Japanese in the breakdown', async () => {
-    stubUsage(
-      usagePayload([makeProvider({id: 'nova-local', name: 'Nova', hostName: 'local'})], {
-        todayUsd: 17,
-        yesterdayUsd: 0,
-        total28dUsd: 17,
-        days: [{date: '2026-12-26', totalUsd: 17, byProvider: {Nova: 5, 'Other models': 12}}],
-      }),
-    );
-
-    renderUsage();
-    await screen.findByRole('article', {name: 'Nova'});
-    const breakdown = screen.getByRole('list');
-    expect(within(breakdown).getByText('ほかのモデル')).toBeTruthy();
-    expect(within(breakdown).queryByText('Other models')).toBeNull();
-    expect(within(breakdown).getByText('$12.00')).toBeTruthy();
+    expect(within(breakdown).queryByText('会社は不明')).toBeNull();
   });
 
   it('in English labels the switch Include in total', async () => {
@@ -953,6 +948,42 @@ describe('usage fetch failures, staleness, and background refresh', () => {
     expect(within(card).getByText(/0\.3% 使用/)).toBeTruthy();
     expect(within(card).getByText(/99\.9% 使用/)).toBeTruthy();
     expect(within(card).queryByRole('progressbar', {name: 'OpenKodo 月次枠'})).toBeTruthy();
+  });
+
+  it('shows pushed Oh My Pi Pass cards with device labels and marks stale numbers as minutes ago', async () => {
+    const updatedAt = Date.now() - 45 * 60_000;
+    stubUsage(
+      usagePayload(
+        [
+          makeProvider({
+            id: 'usage-push-Atlas-local',
+            name: 'Oh My Pi Pass',
+            hostName: 'Atlas',
+            memoryOnly: true,
+            pushed: true,
+            updatedAt,
+            windows: [{id: '5h', label: '5h window', usedPercent: 58.5, resetsAt: null}],
+          }),
+          makeProvider({
+            id: 'usage-push-Scout-local',
+            name: 'Oh My Pi Pass',
+            hostName: 'Scout',
+            memoryOnly: true,
+            pushed: true,
+            updatedAt: Date.now(),
+            windows: [{id: '5h', label: '5h window', usedPercent: 41.2, resetsAt: null}],
+          }),
+        ],
+        {todayUsd: 0, yesterdayUsd: 0, total28dUsd: 0, days: []},
+      ),
+    );
+    renderUsage();
+    const cards = await screen.findAllByRole('article', {name: 'Oh My Pi Pass'});
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]!).getByText('Atlas')).toBeTruthy();
+    expect(within(cards[0]!).getByText('45分前の数字')).toBeTruthy();
+    expect(within(cards[1]!).getByText('Scout')).toBeTruthy();
+    expect(within(cards[1]!).queryByText(/分前の数字/)).toBeNull();
   });
 
   it('removes work-laptop entries from the usage cache', async () => {

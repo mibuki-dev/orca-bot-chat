@@ -8,8 +8,10 @@ import {AnimatedIcon} from '../components/icons/AnimatedIcon';
 import {ActivityIcon} from '../components/icons/animated/activity';
 import {MailCheckIcon} from '../components/icons/animated/mail-check';
 import {MessageSquareIcon} from '../components/icons/animated/message-square';
+import {ClockIcon} from '../components/icons/animated/clock';
 import {useHistoryOverlay} from '../components/patterns/historyOverlay';
 import {ChatsView} from '../features/chats/ChatsView';
+import {rememberSelectedThread} from '../features/chats/useChatThread';
 import {
   BOT_ORDER_KEY,
   CHAT_SORT_KEY,
@@ -31,24 +33,28 @@ import {
 import {ShortcutsDialog} from '../features/keyboard/ShortcutsDialog';
 import {OPEN_INBOX_ITEM_EVENT} from '../features/links/externalLink';
 import {UsageView} from '../features/usage/UsageView';
+import {ScheduleView, type ScheduleTaskConversation} from '../features/schedule/ScheduleView';
 import {I18nProvider, useI18n} from '../i18n';
 import {storageKey} from '../features/shared/storage';
 import {hasActiveDraft} from '../features/shared/draftPresence';
 import {
   clearViewState,
+  conversationMarker,
   isViewStateExpired,
   markViewStateHidden,
   pruneExpiredViewState,
   readActiveTab,
   readViewState,
+  type RestorableTab,
   writeActiveTab,
+  writeChatsOpen,
 } from '../features/shared/viewState';
 
 const MODE_KEY = storageKey('mode');
 const OPEN_STYLE_KEY = storageKey('open-style');
 const FONT_SIZE_KEY = storageKey('font-size');
 const SUBCHAT_LIMIT_KEY = storageKey('subchat-limit');
-type MainTab = 'inbox' | 'chats' | 'usage';
+type MainTab = RestorableTab;
 
 function initialActiveTab(): MainTab {
   if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('uid')) {
@@ -109,6 +115,9 @@ function AppShell() {
   const [inboxResetTick, setInboxResetTick] = useState(0);
   const [chatsResetTick, setChatsResetTick] = useState(0);
   const [viewResetTick, setViewResetTick] = useState(0);
+  const [chatOpenedFromSchedule, setChatOpenedFromSchedule] = useState(false);
+  const [scheduleConversationTarget, setScheduleConversationTarget] =
+    useState<ScheduleTaskConversation | null>(null);
   const pendingResetClearRef = useRef(false);
   const [kbMode, setKbMode] = useState<KeyboardMode>('board');
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -122,6 +131,30 @@ function AppShell() {
   useEffect(() => {
     writeActiveTab(activeTab);
   }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab === 'chats') return;
+    setChatOpenedFromSchedule(false);
+    setScheduleConversationTarget(null);
+  }, [activeTab]);
+
+  const handleOpenScheduleConversation = useCallback(
+    (conversation: ScheduleTaskConversation) => {
+      const hostId = conversation.hostId ?? 'local';
+      writeChatsOpen(conversationMarker(hostId, conversation.sessionId));
+      rememberSelectedThread(null);
+      setScheduleConversationTarget(conversation);
+      setChatOpenedFromSchedule(true);
+      setActiveTab('chats');
+    },
+    [],
+  );
+
+  const handleReturnToSchedule = useCallback(() => {
+    setChatOpenedFromSchedule(false);
+    setScheduleConversationTarget(null);
+    setActiveTab('schedule');
+  }, []);
 
   useEffect(() => {
     if (!pendingResetClearRef.current) return;
@@ -501,6 +534,11 @@ function AppShell() {
           lastGKeyAtRef.current = 0;
           setActiveTab('usage');
           break;
+        case '4':
+          e.preventDefault();
+          lastGKeyAtRef.current = 0;
+          setActiveTab('schedule');
+          break;
         case ',':
           e.preventDefault();
           lastGKeyAtRef.current = 0;
@@ -559,6 +597,10 @@ function AppShell() {
                 botOrder={resolvedBotOrder}
                 onBotProfilesChange={mergeBotProfiles}
                 onOpenSettings={() => setSettingsOpen(true)}
+                openConversationTarget={scheduleConversationTarget}
+                onReturnToSchedule={
+                  chatOpenedFromSchedule ? handleReturnToSchedule : undefined
+                }
               />
             </div>
           )}
@@ -568,6 +610,25 @@ function AppShell() {
                 isActive
                 boardCommandsRef={boardCommandsRef}
                 onOpenSettings={() => setSettingsOpen(true)}
+              />
+            </div>
+          )}
+          {(activeTab === 'schedule' || chatOpenedFromSchedule) && (
+            <div
+              hidden={activeTab !== 'schedule'}
+              className={
+                activeTab === 'schedule' ? 'app-tab-pane' : 'app-tab-pane app-tab-pane-hidden'
+              }>
+              <ScheduleView
+                isActive={activeTab === 'schedule'}
+                keepDetailOverlay={chatOpenedFromSchedule}
+                boardCommandsRef={boardCommandsRef}
+                onOpenSettings={() => setSettingsOpen(true)}
+                botOrder={resolvedBotOrder}
+                botProfiles={botProfiles}
+                onBotProfilesChange={mergeBotProfiles}
+                onOpenConversation={handleOpenScheduleConversation}
+                resetViewTick={viewResetTick}
               />
             </div>
           )}
@@ -591,11 +652,13 @@ function AppShell() {
                 <span className="hint-item">
                   <Kbd keys="[/]" /> {t('kbBarBot')}
                 </span>
+                {activeTab !== 'schedule' && (
+                  <span className="hint-item">
+                    <Kbd keys="i" /> {t('kbBarInput')}
+                  </span>
+                )}
                 <span className="hint-item">
-                  <Kbd keys="i" /> {t('kbBarInput')}
-                </span>
-                <span className="hint-item">
-                  <Kbd keys="1-3" /> {t('kbBarScreens')}
+                  <Kbd keys="1-4" /> {t('kbBarScreens')}
                 </span>
               </span>
             ) : (
@@ -670,6 +733,19 @@ function AppShell() {
                 <AnimatedIcon icon={ActivityIcon} size={18} />
               </span>
               <span className="footer-nav-label">{t('tabUsage')}</span>
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'schedule' ? 'page' : undefined}
+              className={
+                activeTab === 'schedule' ? 'footer-nav-btn footer-nav-btn-active' : 'footer-nav-btn'
+              }
+              onClick={() => setActiveTab('schedule')}>
+              <span className="footer-nav-icon-wrap">
+                <AnimatedIcon icon={ClockIcon} size={18} />
+              </span>
+              <span className="footer-nav-label">{t('tabSchedule')}</span>
             </button>
           </nav>
         )}

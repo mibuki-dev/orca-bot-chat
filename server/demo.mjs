@@ -1,5 +1,28 @@
+import {DEMO_BOT_AVATARS} from './demoAvatars.mjs';
 import {localizeDemoText} from './messages.mjs';
+import {appendOwnerMemo} from './schedule.mjs';
 import {generateVapidKeyPair} from './webpush.mjs';
+
+const DEMO_PDF_NAME = 'morning-letter-notes.pdf';
+const DEMO_PDF_BYTES = Buffer.from(
+  [
+    'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBv',
+    'YmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwg',
+    'L1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA1OTUgODQyXSAvUmVzb3VyY2VzIDw8',
+    'IC9Gb250IDw8IC9GMSA0IDAgUiA+PiA+PiAvQ29udGVudHMgNSAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwg',
+    'L1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iago1IDAg',
+    'b2JqCjw8IC9MZW5ndGggMzIwID4+CnN0cmVhbQpCVAovRjEgMjAgVGYKNzIgNzYwIFRkCihNb3JuaW5nIExl',
+    'dHRlciBOb3RlcykgVGoKMCAtMzIgVGQKL0YxIDEyIFRmCihUaHJlZSB1bnNpZ25lZCBsZXR0ZXJzIGFycml2',
+    'ZWQgTW9uZGF5IHRvIFdlZG5lc2RheS4pIFRqCjAgLTIwIFRkCihBbGwgdGhyZWUgcG9zdG1hcmtzIGFyZSBm',
+    'cm9tIHRoZSBoYXJib3Igb2ZmaWNlLikgVGoKMCAtMjAgVGQKKFRoZSBwYXBlciBzaG93cyBhIGZhaW50IGxl',
+    'bW9uIHdhdGVybWFyayBpbiB0aGUgbGlnaHQuKSBUagowIC0yMCBUZAooVGhpcyBzYW1wbGUgbm90ZSBpcyBm',
+    'b3IgdGhlIE9yY2EgQm90IENoYXQgZGVtby4pIFRqCkVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAw',
+    'MDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAw',
+    'MDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDAzMTEgMDAwMDAgbiAKdHJhaWxlcgo8',
+    'PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo2ODEKJSVFT0YK',
+  ].join(''),
+  'base64',
+);
 
 const BOT_TONE_CLASSES = [
   'bot-tone-slate',
@@ -48,6 +71,7 @@ const DEMO_BOTS = [
     role: demoText('Trip planner'),
     monogram: botMonogram('Atlas'),
     toneClass: botToneClass('Atlas'),
+    avatarUrl: './api/bots/Atlas/avatar?rev=1',
   },
   {
     id: 'Nova',
@@ -58,6 +82,7 @@ const DEMO_BOTS = [
     role: demoText('Sky snack planner'),
     monogram: botMonogram('Nova'),
     toneClass: botToneClass('Nova'),
+    avatarUrl: './api/bots/Nova/avatar?rev=1',
   },
   {
     id: 'Scout',
@@ -70,6 +95,15 @@ const DEMO_BOTS = [
     toneClass: botToneClass('Scout'),
   },
 ];
+
+function demoRemoteAvatarBots() {
+  const map = new Map();
+  for (const bot of DEMO_BOTS) {
+    if (!bot.avatarUrl) continue;
+    map.set(bot.name, {hostId: 'local', orcaBotId: bot.orcaBotId, rev: '1'});
+  }
+  return map;
+}
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -130,6 +164,13 @@ function createInitialItems(nowMs) {
       fullContext: demoText('Every morning around 7, an unsigned letter arrives in the mailbox. No sender name, just a short line and a small drawing inside.\n\nWith the three letters from Monday to Wednesday side by side, all arrived during the 7:00 hour and all carry the harbor postmark. Held to the light, the paper shows a faint lemon watermark.\n\nWhere do you want to look first?'),
       links: [],
       images: [],
+      files: [
+        {
+          name: DEMO_PDF_NAME,
+          size: DEMO_PDF_BYTES.length,
+          url: './api/items/demo-scout-letter/files/0',
+        },
+      ],
       updatedAtMs: nowMs - 3 * MINUTE,
       unread: true,
       status: 'needs_you',
@@ -228,8 +269,9 @@ function createInitialItems(nowMs) {
 function createInitialSessions(nowMs) {
   const sessions = new Map();
   const add = (session) => {
-    sessions.set(session.sessionId, session);
-    return session;
+    const entry = {...session, submissions: []};
+    sessions.set(entry.sessionId, entry);
+    return entry;
   };
 
   add({
@@ -613,11 +655,250 @@ function previewOf(session, locale = 'en') {
   return '';
 }
 
+function createDemoSchedule(baseMs) {
+  return {
+    running: [
+      {
+        id: 'demo-running-2',
+        title: 'Survey harbor postmarks',
+        repo: 'harbor-notes',
+        bot: 'Scout',
+        hostId: 'work-laptop',
+        hostName: 'work-laptop',
+        startedAt: baseMs - 25 * MINUTE,
+      },
+      {
+        id: 'demo-running-1',
+        title: 'Plan the weekend lighthouse route',
+        repo: 'coast-guide',
+        bot: 'Atlas',
+        hostId: 'local',
+        hostName: 'local',
+        startedAt: baseMs - 12 * MINUTE,
+      },
+      {
+        id: 'demo-running-3',
+        title: 'Refresh demo workspace',
+        repo: 'demo-ops',
+        bot: null,
+        hostId: 'local',
+        hostName: 'local',
+        startedAt: baseMs - 4 * MINUTE,
+      },
+    ],
+    once: [
+      {
+        id: 'demo-once-1',
+        title: 'Send lighthouse packing list',
+        prompt: 'Draft the weekend packing list for the lighthouse tour and post it to the chat.',
+        repo: 'coast-guide',
+        bot: 'Atlas',
+        hostId: 'local',
+        hostName: 'local',
+        dueAt: baseMs + 45 * MINUTE,
+        nextRunAt: null,
+        enabled: true,
+        timezone: null,
+      },
+      {
+        id: 'demo-once-2',
+        title: 'Buy rooftop snacks',
+        prompt: 'Pick up soda, cookies, and moon-phase snacks for Friday night.',
+        repo: 'sky-snacks',
+        bot: 'Nova',
+        hostId: 'local',
+        hostName: 'local',
+        dueAt: baseMs + 3 * HOUR,
+        nextRunAt: null,
+        enabled: false,
+        timezone: null,
+      },
+      {
+        id: 'demo-once-3',
+        title: 'Archive November notes',
+        prompt: "Move last month's harbor notes into the archive folder.",
+        repo: 'harbor-notes',
+        bot: null,
+        hostId: 'work-laptop',
+        hostName: 'work-laptop',
+        dueAt: baseMs + 26 * HOUR,
+        nextRunAt: null,
+        enabled: true,
+        timezone: null,
+      },
+    ],
+    recurring: [
+      {
+        id: 'demo-recurring-1',
+        title: 'Hourly inbox check',
+        prompt: 'Check the inbox and report anything that needs a decision.',
+        repo: 'assistant-ops',
+        bot: 'Atlas',
+        hostId: 'local',
+        hostName: 'local',
+        dueAt: null,
+        nextRunAt: baseMs + 20 * MINUTE,
+        enabled: true,
+        timezone: null,
+      },
+      {
+        id: 'demo-recurring-2',
+        title: 'Nightly cache cleanup',
+        prompt: 'Clear old cache entries and report the space freed.',
+        repo: 'assistant-ops',
+        bot: 'Scout',
+        hostId: 'local',
+        hostName: 'local',
+        dueAt: null,
+        nextRunAt: baseMs + 8 * HOUR,
+        enabled: false,
+        timezone: null,
+      },
+    ],
+  };
+}
+
+function findDemoScheduleTarget(schedule, id) {
+  return (
+    schedule.once.find((row) => row.id === id) ??
+    schedule.recurring.find((row) => row.id === id) ??
+    null
+  );
+}
+
 export function createDemoRpcClient({now = Date.now} = {}) {
   const createdAt = now();
   const bots = Object.fromEntries(DEMO_BOTS.map((bot) => [bot.name, {...bot}]));
   const demoItems = createInitialItems(createdAt);
   const sessions = createInitialSessions(createdAt);
+  const demoSchedule = createDemoSchedule(createdAt);
+  const runningDetails = {
+    'demo-running-1': {
+      lastReport: demoText('Drafting the lighthouse route with ferry times and a backup plan.'),
+      prompt: demoText(
+        'Plan a relaxed weekend route to the old lighthouse, including ferry times, food stops, and a rainy-day backup.',
+      ),
+      pr: {number: 12, url: 'https://github.com/example/coast-guide/pull/12'},
+      conversation: {
+        hostId: 'local',
+        hostName: 'local',
+        sessionId: 'demo-atlas-gear',
+        bot: 'Atlas',
+        orcaBotId: 'bot-atlas',
+      },
+    },
+    'demo-running-2': {
+      lastReport: demoText('Comparing the morning and evening postmarks from the harbor letters.'),
+      prompt: demoText('Survey the harbor postmarks and summarize any repeating marks.'),
+      pr: null,
+      conversation: {
+        hostId: 'work-laptop',
+        hostName: 'work-laptop',
+        sessionId: 'demo-scout-stamps',
+        bot: 'Scout',
+        orcaBotId: 'bot-scout',
+      },
+    },
+    'demo-running-3': {
+      lastReport: demoText('Rebuilding the sample workspace files.'),
+      prompt: demoText('Refresh the demo workspace so all sample screens stay consistent.'),
+      pr: null,
+      conversation: null,
+    },
+  };
+  const finishedDetails = [
+    {
+      id: 'worktree:demo-harbor::pane-1',
+      kind: 'worktree',
+      title: 'Review harbor postmark notes',
+      repo: 'harbor-notes',
+      bot: 'Scout',
+      hostId: 'work-laptop',
+      hostName: 'work-laptop',
+      outcome: 'success',
+      endedAt: createdAt - 20 * MINUTE,
+      state: 'finished',
+      startedAt: createdAt - 90 * MINUTE,
+      lastReport: demoText('Postmark survey notes are ready with three new leads.'),
+      prompt: demoText('Survey the harbor postmarks and summarize any repeating marks.'),
+      pr: {number: 5, url: 'https://github.com/example/harbor-notes/pull/5'},
+      conversation: {
+        hostId: 'work-laptop',
+        hostName: 'work-laptop',
+        sessionId: 'demo-scout-stamps',
+        bot: 'Scout',
+        orcaBotId: 'bot-scout',
+      },
+    },
+    {
+      id: 'run:demo-auto-1:demo-run-1',
+      kind: 'run',
+      title: 'Send lighthouse packing list',
+      repo: 'coast-guide',
+      bot: 'Atlas',
+      hostId: 'local',
+      hostName: 'local',
+      outcome: 'success',
+      endedAt: createdAt - 35 * MINUTE,
+      state: 'finished',
+      startedAt: createdAt - 40 * MINUTE,
+      lastReport: demoText('Packing list sent to chat with ferry times and rain gear.'),
+      prompt: demoText(
+        'Draft the weekend packing list for the lighthouse tour and post it to the chat.',
+      ),
+      pr: {number: 12, url: 'https://github.com/example/coast-guide/pull/12'},
+      conversation: {
+        hostId: 'local',
+        hostName: 'local',
+        sessionId: 'demo-atlas-gear',
+        bot: 'Atlas',
+        orcaBotId: 'bot-atlas',
+      },
+    },
+    {
+      id: 'run:demo-auto-2:demo-run-2',
+      kind: 'run',
+      title: 'Nightly cache cleanup',
+      repo: 'assistant-ops',
+      bot: 'Nova',
+      hostId: 'local',
+      hostName: 'local',
+      outcome: 'failure',
+      endedAt: createdAt - 2 * HOUR,
+      state: 'finished',
+      startedAt: createdAt - 2 * HOUR,
+      lastReport: demoText('Could not start the bot because the workspace was locked.'),
+      prompt: demoText('Clear old cache entries and report the space freed.'),
+      pr: null,
+      conversation: null,
+    },
+  ];
+  const finishedRows = finishedDetails.map(
+    ({state: _state, startedAt: _startedAt, lastReport: _lastReport, prompt: _prompt, pr: _pr, conversation: _conversation, ...row}) =>
+      row,
+  );
+  const finishedPreview = finishedRows.filter((row) => row.kind === 'worktree');
+  const demoTaskDetails = new Map();
+  for (const row of demoSchedule.running) {
+    const extra = runningDetails[row.id] ?? {
+      lastReport: '',
+      prompt: '',
+      pr: null,
+      conversation: null,
+    };
+    const detail = {
+      ...row,
+      kind: 'worktree',
+      state: 'running',
+      outcome: null,
+      endedAt: null,
+      ...extra,
+    };
+    demoTaskDetails.set(`${row.hostId}\n${row.id}`, detail);
+  }
+  for (const detail of finishedDetails) {
+    demoTaskDetails.set(`${detail.hostId}\n${detail.id}`, detail);
+  }
   let sequence = 100;
 
   function findSession(sessionId) {
@@ -640,6 +921,7 @@ export function createDemoRpcClient({now = Date.now} = {}) {
       unread: false,
       updatedAtMs: now(),
       queuedMessages: [],
+      submissions: [],
       entries: [],
     };
     sessions.set(session.sessionId, session);
@@ -664,7 +946,7 @@ export function createDemoRpcClient({now = Date.now} = {}) {
       items.sort(
         (a, b) => Number(b.unread) - Number(a.unread) || a.updatedAtMinutesAgo - b.updatedAtMinutesAgo,
       );
-      return localizeDemoValue(
+      const localized = localizeDemoValue(
         {
           bots: Object.fromEntries(Object.entries(bots).map(([key, bot]) => [key, {...bot}])),
           items,
@@ -673,6 +955,13 @@ export function createDemoRpcClient({now = Date.now} = {}) {
         },
         locale,
       );
+      const filePathsByUid = new Map();
+      if (demoItems.some((item) => item.uid === 'demo-scout-letter')) {
+        filePathsByUid.set('demo-scout-letter', [
+          {name: DEMO_PDF_NAME, bytes: DEMO_PDF_BYTES},
+        ]);
+      }
+      return {...localized, filePathsByUid, remoteAvatarBots: demoRemoteAvatarBots()};
     },
 
     async markItem({uid, seen, unread}) {
@@ -750,33 +1039,51 @@ export function createDemoRpcClient({now = Date.now} = {}) {
             ...JSON.parse(JSON.stringify(session.entries)),
             ...demoQueuedEntries(session),
           ],
+          submissions: Array.isArray(session.submissions)
+            ? JSON.parse(JSON.stringify(session.submissions))
+            : [],
           acknowledgedAt: 0,
         },
         locale,
       );
     },
 
-    async sendChatMessage({sessionId, text}) {
+    async sendChatMessage({sessionId, text, clientOperationId}) {
       const session = findSession(sessionId);
       if (!session) throw new Error('Thread not found');
       const sentText = String(text ?? '').trim();
+      const clientMessageId =
+        typeof clientOperationId === 'string' && clientOperationId.trim()
+          ? clientOperationId.trim()
+          : null;
       const timestamp = now();
       if (session.live === 'replying' || session.live === 'running') {
         sequence += 1;
         if (sentText) {
           if (!Array.isArray(session.queuedMessages)) session.queuedMessages = [];
+          const queuedMessageId = `demo-queued-${sequence}`;
           session.queuedMessages.push({
-            messageId: `demo-queued-${sequence}`,
+            messageId: queuedMessageId,
             state: 'waiting',
             text: sentText,
           });
+          if (clientMessageId) {
+            if (!Array.isArray(session.submissions)) session.submissions = [];
+            session.submissions.push({
+              clientMessageId,
+              dispatchState: 'pending',
+              providerItemId: null,
+              queuedMessageId,
+            });
+          }
         }
         session.updatedAtMs = timestamp;
         session.unread = false;
         return {operationId: `demo-op-${sequence}`};
       }
       sequence += 1;
-      const userId = `demo-u-${sequence}`;
+      const sentNumber = clientMessageId ?? `demo-${sequence}`;
+      const userId = `orca:${sentNumber}`;
       const assistantId = `demo-a-${sequence + 1}`;
       if (sentText) {
         session.entries.push({
@@ -786,6 +1093,14 @@ export function createDemoRpcClient({now = Date.now} = {}) {
           text: sentText,
           visuals: [],
         });
+        if (clientMessageId) {
+          if (!Array.isArray(session.submissions)) session.submissions = [];
+          session.submissions.push({
+            clientMessageId,
+            dispatchState: 'accepted',
+            providerItemId: `claude:${session.sessionId}:${sequence}`,
+          });
+        }
       }
       session.entries.push({
         id: assistantId,
@@ -813,13 +1128,27 @@ export function createDemoRpcClient({now = Date.now} = {}) {
       if (index === -1) throw new Error('Queued message not found');
       const [moved] = queued.splice(index, 1);
       sequence += 1;
+      const submission = Array.isArray(session.submissions)
+        ? session.submissions.find(
+            (entry) =>
+              entry &&
+              entry.queuedMessageId === messageId &&
+              entry.dispatchState === 'pending',
+          )
+        : null;
+      const sentNumber = submission?.clientMessageId ?? `demo-${sequence}`;
+      const userId = `orca:${sentNumber}`;
       session.entries.push({
-        id: `demo-u-${sequence}`,
+        id: userId,
         kind: 'message',
         role: 'user',
         text: moved.text,
         visuals: [],
       });
+      if (submission) {
+        submission.dispatchState = 'accepted';
+        submission.providerItemId = `claude:${session.sessionId}:${sequence}`;
+      }
       session.updatedAtMs = now();
       session.unread = false;
       return {operationId: `demo-op-${sequence}`};
@@ -866,6 +1195,66 @@ export function createDemoRpcClient({now = Date.now} = {}) {
 
     async readChatAttachment() {
       throw new Error('Attachments are not loaded in demo mode');
+    },
+
+    async readRemoteBotAvatar({orcaBotId}) {
+      return DEMO_BOT_AVATARS[orcaBotId] ?? null;
+    },
+
+    async fetchSchedule({locale = 'en'} = {}) {
+      const once = [...demoSchedule.once].sort((a, b) => a.dueAt - b.dueAt);
+      const recurring = [...demoSchedule.recurring].sort((a, b) => a.nextRunAt - b.nextRunAt);
+      const localized = localizeDemoValue(
+        {
+          running: demoSchedule.running,
+          once,
+          recurring,
+          finished: finishedPreview,
+          offlineHosts: [],
+          bots: Object.fromEntries(Object.entries(bots).map(([key, bot]) => [key, {...bot}])),
+        },
+        locale,
+      );
+      return {...localized, remoteAvatarBots: demoRemoteAvatarBots()};
+    },
+
+    async fetchScheduleFinished({locale = 'en'} = {}) {
+      return localizeDemoValue(
+        {finished: [...finishedRows], offlineHosts: []},
+        locale,
+      );
+    },
+
+    async fetchScheduleItemDetail({hostId = 'local', id, locale = 'en'} = {}) {
+      const detail = demoTaskDetails.get(`${hostId}\n${id}`) ?? null;
+      return detail ? localizeDemoValue({...detail}, locale) : null;
+    },
+
+    async updateScheduleAutomation({id, dueAt, enabled, memo}) {
+      const target = findDemoScheduleTarget(demoSchedule, id);
+      if (!target) throw new Error('Automation not found');
+      if (dueAt !== undefined) target.dueAt = dueAt;
+      if (enabled !== undefined) target.enabled = enabled;
+      if (memo !== undefined) target.prompt = appendOwnerMemo(target.prompt, memo);
+      return {automation: {...target}};
+    },
+
+    async runScheduleAutomation({id}) {
+      const target = findDemoScheduleTarget(demoSchedule, id);
+      if (!target) throw new Error('Automation not found');
+      sequence += 1;
+      return {runId: `demo-run-${sequence}`};
+    },
+
+    async removeScheduleAutomation({id}) {
+      for (const list of [demoSchedule.once, demoSchedule.recurring]) {
+        const index = list.findIndex((row) => row.id === id);
+        if (index !== -1) {
+          list.splice(index, 1);
+          return {removed: true, id};
+        }
+      }
+      return {removed: false, id};
     },
   };
 }

@@ -1,6 +1,6 @@
 import {storageKey} from './storage';
 
-export type RestorableTab = 'inbox' | 'chats' | 'usage';
+export type RestorableTab = 'inbox' | 'chats' | 'usage' | 'schedule';
 
 type StoredChatPosition = {
   entry: string;
@@ -22,6 +22,10 @@ type StoredViewState = {
     positions?: Record<string, StoredChatPosition>;
   };
   usage?: {scroll?: number};
+  schedule?: {
+    open?: string;
+    scroll?: number;
+  };
 };
 
 const VIEW_STATE_KEY = storageKey('view-state:v1');
@@ -167,6 +171,10 @@ export function entryMarker(
   return makeMarker([hostOf(hostId), sessionId, entryId]);
 }
 
+export function scheduleMarker(hostId: string | undefined, automationId: string): string {
+  return makeMarker([hostOf(hostId), 'schedule', automationId]);
+}
+
 function cleanMarker(value: unknown): string | undefined {
   return typeof value === 'string' && MARKER_PATTERN.test(value) ? value : undefined;
 }
@@ -178,7 +186,9 @@ function cleanScroll(value: unknown): number | undefined {
 }
 
 function cleanTab(value: unknown): RestorableTab | undefined {
-  return value === 'inbox' || value === 'chats' || value === 'usage' ? value : undefined;
+  return value === 'inbox' || value === 'chats' || value === 'usage' || value === 'schedule'
+    ? value
+    : undefined;
 }
 
 function cleanTimestamp(value: unknown): number | undefined {
@@ -243,6 +253,16 @@ function sanitizeViewState(raw: unknown): StoredViewState {
   if (source.usage && typeof source.usage === 'object') {
     const scroll = cleanScroll((source.usage as Record<string, unknown>).scroll);
     if (scroll !== undefined) state.usage = {scroll};
+  }
+
+  if (source.schedule && typeof source.schedule === 'object') {
+    const schedule = source.schedule as Record<string, unknown>;
+    const cleanSchedule: NonNullable<StoredViewState['schedule']> = {};
+    const open = cleanMarker(schedule.open);
+    if (open) cleanSchedule.open = open;
+    const scroll = cleanScroll(schedule.scroll);
+    if (scroll !== undefined) cleanSchedule.scroll = scroll;
+    if (Object.keys(cleanSchedule).length > 0) state.schedule = cleanSchedule;
   }
   return state;
 }
@@ -441,5 +461,29 @@ export function readUsageScroll(): number | null {
 export function writeUsageScroll(px: number): void {
   updateViewState((state) => {
     state.usage = {scroll: Math.max(0, Math.round(px))};
+  });
+}
+
+export function readScheduleOpen(): string | null {
+  return readViewState().schedule?.open ?? null;
+}
+
+export function writeScheduleOpen(marker: string | null): void {
+  updateViewState((state) => {
+    const schedule = {...state.schedule};
+    if (marker) schedule.open = marker;
+    else delete schedule.open;
+    if (schedule.open || schedule.scroll !== undefined) state.schedule = schedule;
+    else delete state.schedule;
+  });
+}
+
+export function readScheduleScroll(): number | null {
+  return readViewState().schedule?.scroll ?? null;
+}
+
+export function writeScheduleScroll(px: number): void {
+  updateViewState((state) => {
+    state.schedule = {...state.schedule, scroll: Math.max(0, Math.round(px))};
   });
 }

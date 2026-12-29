@@ -26,6 +26,7 @@ function makeHome() {
 type TurnFixture = {
   id: string;
   model: string;
+  requestedModel?: string;
   timestamp: string;
   inputTokens: number;
   cacheRead?: number;
@@ -62,6 +63,7 @@ function writeTurnsHome(homeDir: string, turns: TurnFixture[], mtimeMs: number) 
           output_tokens: turn.outputTokens,
         },
       },
+      ...(turn.requestedModel ? {requestedModel: turn.requestedModel} : {}),
       timestamp: turn.timestamp,
     }),
   );
@@ -161,7 +163,7 @@ describe('usage ledger dates and company classification', () => {
     }
   });
 
-  it('does not infer company from time and groups unknown-company models as unclassified', () => {
+  it('does not infer company from time and labels unknown-company models by model name', () => {
     const tokens = {inp: 1_000_000, cr: 0, cw: 0, out: 0};
     const times = [
       '2026-12-28T01:00:00.000Z',
@@ -175,7 +177,7 @@ describe('usage ledger dates and company classification', () => {
         'Asia/Tokyo',
       );
       expect(priced, iso).not.toBeNull();
-      expect(priced?.provider, iso).toBe('Unclassified');
+      expect(priced?.provider, iso).toBe('DeepSeek V4.1 Flash (company unknown)');
       expect(priced?.costUsd, iso).toBeCloseTo(0.3, 12);
       expect(priced?.dateKey, iso).toBe(dateKeyAt(Date.parse(iso), 'Asia/Tokyo'));
     }
@@ -239,6 +241,7 @@ describe('usage ledger dates and company classification', () => {
         'Asia/Tokyo',
       )?.provider,
     ).toBe('Antigravity');
+
     expect(
       classifyAndPriceTurn({model: 'claude-saga-6-1', epochMs: epoch, ...tokens}, 'Asia/Tokyo')
         ?.provider,
@@ -321,7 +324,56 @@ describe('usage ledger dates and company classification', () => {
     expect(full('claude-example-9')).toBeCloseTo(2 + 0.1 + 2.5 + 10, 12);
   });
 
-  it('aggregates unknown-company models into one unclassified bucket in the daily breakdown and includes them in totals', async () => {
+  it('uses requestedModel prefixes and modelCompanies to identify the company and its price', () => {
+    const epoch = Date.parse('2026-12-28T01:00:00.000Z');
+    const tokens = {inp: 1_000_000, cr: 0, cw: 0, out: 0};
+    const priced = (
+      requestedModel: string | null,
+      model = 'deepseek-v4.1-flash-1214',
+      modelCompanies: Record<string, string> | null = null,
+    ) => classifyAndPriceTurn(
+      {
+        model,
+        requestedModel,
+        epochMs: epoch,
+        ...tokens,
+      },
+      'Asia/Tokyo',
+      modelCompanies,
+    );
+
+    const openDesign = priced('opendesign/deepseek-v4.1-flash-1214');
+    expect(openDesign?.provider).toBe('OpenDesign');
+    expect(openDesign?.costUsd).toBeCloseTo(0.15, 12);
+
+    const omPass = priced('stencil/deepseek/deepseek-v4.1-flash');
+    expect(omPass?.provider).toBe('Oh My Pi Pass');
+    expect(omPass?.costUsd).toBeCloseTo(0.15, 12);
+
+    const openKodo = priced('deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-1214', {
+      'deepseek-v4.1-flash-1214': 'OpenKodo',
+    });
+    expect(openKodo?.provider).toBe('OpenKodo');
+    expect(openKodo?.costUsd).toBeCloseTo(0.3, 12);
+
+    const unmappedDraw = priced('draw-model');
+    expect(unmappedDraw?.provider).toBe('DeepSeek V4.1 Flash (company unknown)');
+    expect(unmappedDraw?.costUsd).toBeCloseTo(0.3, 12);
+
+    const mappedDraw = priced('draw-model', 'deepseek-v4.1-flash-1214', {
+      'draw-model': 'OpenCode Go',
+    });
+    expect(mappedDraw?.provider).toBe('OpenCode Go');
+    expect(mappedDraw?.costUsd).toBeCloseTo(0.15, 12);
+
+    const returnedModelWins = priced('draw-model', 'deepseek-v4.1-flash:1214');
+    expect(returnedModelWins?.provider).toBe('Ollama Cloud');
+
+    expect(priced('anthropic/unlisted-model', 'unlisted-model')?.provider).toBe('Other models');
+    expect(priced('xai/unlisted-model', 'unlisted-model')?.provider).toBe('Other models');
+  });
+
+  it('aggregates unknown-company models into one model-named bucket in the daily breakdown and includes them in totals', async () => {
     const {homeDir, stateDir} = makeHome();
     const nowMs = Date.parse('2026-12-28T13:00:00.000Z');
     writeTurnsHome(
@@ -354,9 +406,139 @@ describe('usage ledger dates and company classification', () => {
     const snapshot = await ledger.getSnapshot({nowMs});
     expect(snapshot.todayKey).toBe('2026-12-28');
     const today = snapshot.dailyUsage.days.at(-1);
-    expect(today?.byProvider).toEqual({Unclassified: 0.6});
+    expect(today?.byProvider).toEqual({'DeepSeek V4.1 Flash (company unknown)': 0.6});
     expect(today?.totalUsd).toBe(0.6);
     expect(snapshot.dailyUsage.total28dUsd).toBe(0.6);
+  });
+
+  it('reads requestedModel and modelCompanies from usage.json to split the daily breakdown', async () => {
+    const {homeDir, stateDir} = makeHome();
+    const nowMs = Date.parse('2026-12-28T13:00:00.000Z');
+    const configPath = join(homeDir, '.config', 'orca-bot-chat', 'usage.json');
+    mkdirSync(dirname(configPath), {recursive: true});
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        plans: {OpenDesign: {plan: 'GO', creditsLimitUsd: 250}},
+        modelCompanies: {'deepseek-v4.1-flash-1214': 'OpenKodo'},
+      }),
+    );
+    writeTurnsHome(
+      homeDir,
+      [
+        {
+          id: 'msg_kodo',
+          model: 'deepseek-v4.1-flash-1214',
+          requestedModel: 'deepseek-v4.1-flash-1214',
+          timestamp: '2026-12-28T01:00:00.000Z',
+          inputTokens: 1_000_000,
+          outputTokens: 0,
+        },
+        {
+          id: 'msg_od',
+          model: 'deepseek-v4.1-flash-1214',
+          requestedModel: 'opendesign/deepseek-v4.1-flash-1214',
+          timestamp: '2026-12-28T02:00:00.000Z',
+          inputTokens: 1_000_000,
+          outputTokens: 0,
+        },
+        {
+          id: 'msg_omp',
+          model: 'deepseek-v4.1-flash-1214',
+          requestedModel: 'stencil/deepseek/deepseek-v4.1-flash',
+          timestamp: '2026-12-28T03:00:00.000Z',
+          inputTokens: 1_000_000,
+          outputTokens: 0,
+        },
+        {
+          id: 'msg_draw',
+          model: 'deepseek-v4.1-flash-1214',
+          requestedModel: 'draw-model',
+          timestamp: '2026-12-28T04:00:00.000Z',
+          inputTokens: 1_000_000,
+          outputTokens: 0,
+        },
+      ],
+      nowMs - 3600_000,
+    );
+    const ledger = createUsageLedger({
+      homeDir,
+      stateDir,
+      now: () => nowMs,
+      timeZone: 'Asia/Tokyo',
+      usageConfigPath: configPath,
+    });
+    await ledger.warmUp();
+    const snapshot = await ledger.getSnapshot({nowMs});
+    const today = snapshot.dailyUsage.days.at(-1);
+    expect(today?.byProvider).toEqual({
+      OpenKodo: 0.3,
+      OpenDesign: 0.15,
+      'Oh My Pi Pass': 0.15,
+      'DeepSeek V4.1 Flash (company unknown)': 0.3,
+    });
+    expect(today?.totalUsd).toBe(0.9);
+  });
+
+  it('keeps previous totals available while rebuilding an old ledger cache', async () => {
+    const {homeDir, stateDir} = makeHome();
+    const nowMs = Date.parse('2026-12-28T13:00:00.000Z');
+    writeTurnsHome(
+      homeDir,
+      [
+        {
+          id: 'msg_cached',
+          model: 'deepseek-v4.1-flash-1214',
+          requestedModel: 'deepseek-v4.1-flash-1214',
+          timestamp: '2026-12-28T01:00:00.000Z',
+          inputTokens: 1_000_000,
+          outputTokens: 0,
+        },
+      ],
+      nowMs - 3600_000,
+    );
+    const first = createUsageLedger({
+      homeDir,
+      stateDir,
+      now: () => nowMs,
+      timeZone: 'Asia/Tokyo',
+    });
+    await first.warmUp();
+    expect((await first.getSnapshot({nowMs})).dailyUsage.total28dUsd).toBe(0.3);
+
+    const configPath = join(homeDir, '.config', 'orca-bot-chat', 'usage.json');
+    mkdirSync(dirname(configPath), {recursive: true});
+    writeFileSync(
+      configPath,
+      JSON.stringify({modelCompanies: {'deepseek-v4.1-flash-1214': 'OpenKodo'}}),
+    );
+    const cachePath = join(stateDir, 'usage-ledger-v2.json');
+    const cached = JSON.parse(readFileSync(cachePath, 'utf8'));
+    for (const rec of Object.values(cached.files) as Array<{classifierTag?: string}>) {
+      delete rec.classifierTag;
+    }
+    writeFileSync(cachePath, JSON.stringify(cached));
+
+    const rebuilding = createUsageLedger({
+      homeDir,
+      stateDir,
+      now: () => nowMs,
+      timeZone: 'Asia/Tokyo',
+      usageConfigPath: configPath,
+    });
+    const warming = rebuilding.warmUp();
+    const during = await rebuilding.getSnapshot({nowMs});
+    expect(during.dailyUsage.total28dUsd).toBeGreaterThan(0);
+    expect(during.dailyUsage.todayUsd).toBeGreaterThan(0);
+    await warming;
+    const after = await rebuilding.getSnapshot({nowMs});
+    expect(after.dailyUsage.days.at(-1)?.byProvider).toEqual({OpenKodo: 0.3});
+    const rewritten = JSON.parse(readFileSync(cachePath, 'utf8'));
+    expect(
+      (Object.values(rewritten.files) as Array<{classifierTag?: string}>).every(
+        (rec) => typeof rec.classifierTag === 'string',
+      ),
+    ).toBe(true);
   });
 
   it('reads only appended bytes and does not double count a partial line or previous duplicates', async () => {
@@ -614,6 +796,63 @@ describe('omp session daily usage', () => {
     await ledger.getSnapshot({nowMs: nowMs + 1000, fresh: true});
     await ledger.warmUp();
     expect(modelCalls).toBe(1);
+  });
+
+  it('applies modelCompanies to omp provider and model names and prices unknown claude- relay names as Other models', async () => {
+    const {homeDir, stateDir} = makeHome();
+    const nowMs = Date.parse('2026-12-28T13:00:00.000Z');
+    const configPath = join(homeDir, '.config', 'orca-bot-chat', 'usage.json');
+    mkdirSync(dirname(configPath), {recursive: true});
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        plans: {OpenDesign: {plan: 'GO'}},
+        modelCompanies: {
+          'relay-provider-a': 'DeepSeek V4.1 Flash (company unknown)',
+          'claude-relay-b': 'Relayed Model Company',
+        },
+      }),
+    );
+    const turn = (id: string, provider: string, model: string) => ({
+      type: 'message',
+      id,
+      timestamp: new Date(nowMs - 3600_000).toISOString(),
+      message: {
+        role: 'assistant',
+        provider,
+        model,
+        usage: {input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: {total: 0}},
+        stopReason: 'stop',
+      },
+    });
+    writeOmpSession(
+      homeDir,
+      'agent/sessions/proj/s.jsonl',
+      [
+        turn('m1', 'relay-provider-a', 'claude-relay-a'),
+        turn('m2', 'custom', 'claude-relay-b'),
+      ],
+      nowMs - 60_000,
+    );
+    const ledger = createUsageLedger({
+      homeDir,
+      stateDir,
+      now: () => nowMs,
+      timeZone: 'Asia/Tokyo',
+      usageConfigPath: configPath,
+      loadOmpModels: async () => ({models: []}),
+    });
+    await ledger.warmUp();
+    const snapshot = await ledger.getSnapshot({nowMs});
+    const day = snapshot.dailyUsage.days.find((d: {date: string}) => d.date === '2026-12-28');
+    expect(day?.byProvider).toEqual({
+      'DeepSeek V4.1 Flash (company unknown)': 0.3,
+      'Relayed Model Company': 0.3,
+    });
+    const serialized = JSON.stringify(snapshot);
+    expect(serialized).not.toContain('relay-provider-a');
+    expect(serialized).not.toContain('claude-relay-a');
+    expect(serialized).not.toContain('claude-relay-b');
   });
 
   it('reads omp sessions under profiles and skips corrupted lines', async () => {

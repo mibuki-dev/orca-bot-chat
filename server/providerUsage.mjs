@@ -583,6 +583,56 @@ async function loadOmpUsageValue({homeDir, signal, runOmp}) {
   return parseOmpUsageValue(payload);
 }
 
+export async function collectOmpPushPayload({
+  label = hostname(),
+  homeDir = homedir(),
+  stateDir = null,
+  now = () => Date.now(),
+  timeZone = null,
+  xdgConfigHome = null,
+  runOmpCommand = runOmpCli,
+  loadOmpModels,
+} = {}) {
+  const usage = await loadOmpUsageValue({
+    homeDir,
+    signal: AbortSignal.timeout(15_000),
+    runOmp: runOmpCommand,
+  });
+  const pass =
+    usage.providers.find((item) => item.provider === 'stencil') ??
+    usage.providers.find((item) => item.name === 'Oh My Pi Pass');
+  if (!pass || !Array.isArray(pass.windows) || pass.windows.length === 0) {
+    throw new Error('No Oh My Pi Pass usage was found on this device');
+  }
+  const resolvedStateDir = stateDir || join(homeDir, '.local', 'state', 'orca-bot-chat');
+  const usageConfigPath = join(
+    xdgConfigHome || join(homeDir, '.config'),
+    'orca-bot-chat',
+    'usage.json',
+  );
+  const ledger = createUsageLedger({
+    homeDir,
+    stateDir: resolvedStateDir,
+    now,
+    timeZone,
+    loadOmpModels,
+    usageConfigPath,
+  });
+  await ledger.warmUp();
+  const windows = withOmpWindowCosts(ledger, 'stencil', pass.windows, now());
+  return {
+    label: String(label || hostname()).trim(),
+    windows: windows.map((win) => ({
+      id: win.id,
+      label: win.label,
+      usedPercent: win.usedPercent,
+      resetsAt: win.resetsAt ?? null,
+      windowMinutes: win.windowMinutes ?? null,
+      ...(typeof win.localCostUsd === 'number' ? {localCostUsd: win.localCostUsd} : {}),
+    })),
+  };
+}
+
 async function fetchOpenDesignControlPlane(controlKey, workspaceIdHint, requestJson) {
   const base = 'https://amr-api.open-design.ai';
   const headers = bearerHeaders(controlKey);
@@ -652,6 +702,30 @@ function isMemoryOnlyProviderItem(item) {
   return item?.memoryOnly === true;
 }
 
+function accountKeyFor(item) {
+  if (typeof item.accountFingerprint === 'string' && item.accountFingerprint.trim()) {
+    return item.accountFingerprint.trim();
+  }
+  return `fallback:${item.name}::${typeof item.plan === 'string' ? item.plan : ''}`;
+}
+
+function hostSegments(hostName) {
+  if (typeof hostName !== 'string') return [];
+  return hostName
+    .split('·')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function coversOldCard(fresh, old) {
+  if (fresh.name !== old.name) return false;
+  if (accountKeyFor(fresh) === accountKeyFor(old)) return true;
+  const oldHosts = hostSegments(old.hostName);
+  if (oldHosts.length === 0) return false;
+  const freshHosts = new Set(hostSegments(fresh.hostName));
+  return oldHosts.every((host) => freshHosts.has(host));
+}
+
 function normalizeOrcaItem(raw, nowMs) {
   if (!isRecord(raw)) return null;
   if (typeof raw.id !== 'string' || typeof raw.name !== 'string') return null;
@@ -677,15 +751,17 @@ function normalizeOrcaItem(raw, nowMs) {
   if (windows.length === 0) return null;
   const updatedAt =
     typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : nowMs;
+  const plan = typeof raw.plan === 'string' ? raw.plan : null;
   return {
     id: raw.id,
     name: raw.name,
     source: 'orca',
     hostName: typeof raw.hostName === 'string' ? raw.hostName : undefined,
     ...(raw.memoryOnly === true ? {memoryOnly: true} : {}),
+    accountFingerprint: accountKeyFor({name: raw.name, plan, accountFingerprint: raw.accountFingerprint}),
     configured: true,
     error: null,
-    plan: typeof raw.plan === 'string' ? raw.plan : null,
+    plan,
     windows,
     creditsRemainingUsd:
       typeof raw.creditsRemainingUsd === 'number' ? raw.creditsRemainingUsd : null,
@@ -707,6 +783,7 @@ function mergeOrcaItems(freshItems, previousItems) {
   const seen = new Set(freshItems.map((item) => item.id));
   for (const old of previousItems) {
     if (seen.has(old.id)) continue;
+    if (freshItems.some((fresh) => coversOldCard(fresh, old))) continue;
     merged.push({...old, preserved: true});
   }
   return merged;
@@ -724,19 +801,27 @@ export function createUsageCollector({
   timeZone = null,
   runOmpCommand = runOmpCli,
   loadOmpModels,
+  usagePushStore = null,
   log = (line) => console.log(line),
   timeoutMs = 4_000,
   ttlMs = 60_000,
   graceMs = GRACE_MS,
 } = {}) {
-  const ledger = createUsageLedger({ homeDir, stateDir, now, timeZone, loadOmpModels });
-  ledger.warmUp();
-  const services = new Map();
   const usageConfigPath = join(
     xdgConfigHome || join(homeDir, '.config'),
     'orca-bot-chat',
     'usage.json',
   );
+  const ledger = createUsageLedger({
+    homeDir,
+    stateDir,
+    now,
+    timeZone,
+    loadOmpModels,
+    usageConfigPath,
+  });
+  ledger.warmUp();
+  const services = new Map();
 
   function serviceFor(def) {
     let service = services.get(def.id);
@@ -773,7 +858,12 @@ export function createUsageCollector({
             name: 'Orca',
             persist: true,
             toStored: (value) => {
-              const items = readOrcaItems(value).filter((item) => !isMemoryOnlyProviderItem(item));
+              const items = readOrcaItems(value)
+                .filter((item) => !isMemoryOnlyProviderItem(item))
+                .map((item) => {
+                  const {accountFingerprint: _accountFingerprint, ...stored} = item;
+                  return stored;
+                });
               return items.length > 0 ? {items} : null;
             },
           }
@@ -1124,10 +1214,15 @@ export function createUsageCollector({
       .filter(Boolean)
       .map((entry) => buildExternalProvider(entry, entry.state));
 
+    const cardDeviceKey = (name, device) =>
+      `${String(name || '').toLowerCase()}\u0000${String(device || '').trim().toLowerCase()}`;
     const ompEntry = externalByKey.get('omp');
     const ompValue = isRecord(ompEntry?.state?.value) ? ompEntry.state.value : null;
     const takenNames = new Set(
       [...enrichedOrca, ...externalList].map((prov) => String(prov.name || '').toLowerCase()),
+    );
+    const takenDevices = new Set(
+      [...enrichedOrca, ...externalList].map((prov) => cardDeviceKey(prov.name, prov.hostName)),
     );
     for (const item of Array.isArray(ompValue?.providers) ? ompValue.providers : []) {
       if (
@@ -1141,6 +1236,7 @@ export function createUsageCollector({
       const nameKey = item.name.toLowerCase();
       if (takenNames.has(nameKey)) continue;
       takenNames.add(nameKey);
+      takenDevices.add(cardDeviceKey(item.name, hostName));
       externalList.push({
         id: `omp-${item.provider}-${hostName}`,
         name: item.name,
@@ -1160,6 +1256,34 @@ export function createUsageCollector({
         creditsLimitUsd: null,
         updatedAt: ompEntry?.state?.updatedAt ?? null,
         pending: Boolean(ompEntry?.state?.fetching),
+      });
+    }
+    const pushedOmp = typeof usagePushStore?.list === 'function' ? usagePushStore.list() : [];
+    for (const entry of pushedOmp) {
+      if (!isRecord(entry) || typeof entry.label !== 'string' || !entry.label.trim()) continue;
+      if (!Array.isArray(entry.windows) || entry.windows.length === 0) continue;
+      const deviceKey = cardDeviceKey('Oh My Pi Pass', entry.label);
+      if (takenDevices.has(deviceKey)) continue;
+      takenDevices.add(deviceKey);
+      externalList.push({
+        id: `usage-push-${encodeURIComponent(entry.label)}-${hostName}`,
+        name: 'Oh My Pi Pass',
+        source: 'external',
+        hostName: entry.label,
+        configured: true,
+        error: null,
+        plan: null,
+        note: null,
+        windows: entry.windows.map((win) => ({...win})),
+        creditsRemainingUsd: null,
+        creditsLimitUsd: null,
+        updatedAt:
+          typeof entry.receivedAt === 'number' && Number.isFinite(entry.receivedAt)
+            ? entry.receivedAt
+            : null,
+        pending: false,
+        memoryOnly: true,
+        pushed: true,
       });
     }
 

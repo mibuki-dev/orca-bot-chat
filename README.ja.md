@@ -94,7 +94,11 @@ Orca の **Settings → Plugins** では **Bot Chat for Orca** という名前�
 
 利用量の画面は、ほかの道具の設定ファイルから API キーを読み、その会社の利用量 API にだけ送ります。ブラウザへ返す前にキーとメールを除きます。
 
-状態のファイルは状態フォルダに置きます。`orca-bot-chat` は `~/.local/state/orca-bot-chat` を使います。変えるときは環境変数 `ORCA_BOT_CHAT_STATE` を設定します。プロバイダーの API が返さないプラン名や使用上限（`creditsLimitUsd`）は、`~/.config/orca-bot-chat/usage.json` の `plans` で指定できます。
+状態のファイルは状態フォルダに置きます。`orca-bot-chat` は `~/.local/state/orca-bot-chat` を使います。変えるときは環境変数 `ORCA_BOT_CHAT_STATE` を設定します。プロバイダーの API が返さないプラン名や使用上限（`creditsLimitUsd`）は、`~/.config/orca-bot-chat/usage.json` の `plans` で指定できます。Claude Code の利用量で、複数の会社が同じモデル名を返す分を会社別に分けるには、同じファイルの `modelCompanies` に記録の `requestedModel` 名からプロバイダー名への対応を書きます（例: `{"deepseek-v4.1-flash-1214": "OpenKodo"}`）。
+
+別の端末の Oh My Pi Pass のカードも出すには、その端末で5分おきに次を動かします（送るのは数字と端末の呼び名だけで、受けた側はメモリにだけ置きます）:
+    node cli.mjs usage push --to <画面の番地> --label <端末の呼び名>
+    */5 * * * * node /path/to/cli.mjs usage push --to <画面の番地> --label <端末の呼び名>
 
 | 読むファイル | 何に使うか | 送り先 |
 |---|---|---|

@@ -50,19 +50,29 @@ import {
 import {
   AttachmentPickerButton,
   PendingAttachmentsStrip,
+  attachmentPayloadsFromEntry,
   useAttachmentStaging,
 } from './attachments';
 import {ConnectGuide} from '../connect/ConnectGuide';
 import {BotAvatar} from '../inbox/BotAvatar';
 import {botOrderRank, type ChatSortOrder} from '../inbox/botOrder';
-import {resolveBotProfile} from '../inbox/bots';
+import {createBotProfile, resolveBotProfile} from '../inbox/bots';
 import {RetryableImage} from '../shared/RetryableImage';
 import type {BotProfile, SubchatLimit} from '../inbox/types';
+import type {ScheduleTaskConversation} from '../schedule/ScheduleView';
 import type {BoardCommands} from '../keyboard/boardCommands';
 import {useVoiceInput} from '../voice/useVoiceInput';
 import {renderInlineMarkdown, renderOrcaMarkdown} from './OrcaMarkdown';
 import {RichComposerInput} from './RichComposerInput';
-import {readLastOpenThread, useChatThread} from './useChatThread';
+import {
+  readLastOpenThread,
+  readRememberedSelectedThread,
+  rememberSelectedThread,
+  useChatThread,
+  type ChatThreadTarget,
+  type PendingMessagePayload,
+  type PendingThreadEntry,
+} from './useChatThread';
 
 function createClientOperationId(): string {
   const bytes = new Uint8Array(16);
@@ -107,6 +117,7 @@ type ChatImageRef = {
 
 type ChatFileRef = {
   name: string;
+  url?: string;
 };
 
 type ChatActivityStep = {
@@ -122,6 +133,8 @@ type ChatEntry =
       role: 'user' | 'assistant';
       queued?: boolean;
       queuedMessageId?: string;
+      queuedState?: string;
+      returnedReason?: string;
       text: string;
       visuals: ChatVisualRef[];
       images?: ChatImageRef[];
@@ -148,7 +161,16 @@ type SelectedThread = {
   orcaBotId: string;
   bot: BotProfile;
   needsSeen?: boolean;
+  preview?: string;
 };
+
+const previewChatEntry = (preview: string): ChatEntry => ({
+  id: '__preview__',
+  kind: 'message',
+  role: 'assistant',
+  text: preview,
+  visuals: [],
+});
 
 type ChatsViewProps = {
   colorMode: 'light' | 'dark';
@@ -160,6 +182,8 @@ type ChatsViewProps = {
   botOrder: readonly string[];
   onBotProfilesChange?: (profiles: Record<string, BotProfile>) => void;
   onOpenSettings: () => void;
+  onReturnToSchedule?: () => void;
+  openConversationTarget?: ScheduleTaskConversation | null;
 };
 
 type ClosingSubchatTarget = {
@@ -428,6 +452,8 @@ export function ChatsView({
   botOrder,
   onBotProfilesChange,
   onOpenSettings,
+  onReturnToSchedule,
+  openConversationTarget,
 }: ChatsViewProps) {
   const numericSubLimit =
     subchatLimit === 'all' ? Number.POSITIVE_INFINITY : Number(subchatLimit) || INITIAL_SUB_LIMIT;
@@ -462,7 +488,12 @@ export function ChatsView({
     fired: boolean;
   } | null>(null);
 
-  const [selected, setSelected] = useState<SelectedThread | null>(null);
+  const [selected, setSelected] = useState<SelectedThread | null>(() =>
+    readChatsOpen() ? readRememberedSelectedThread<SelectedThread>() : null,
+  );
+  useEffect(() => {
+    rememberSelectedThread(selected);
+  }, [selected]);
   const activeSessionRef = useRef<SelectedThread | null>(null);
   activeSessionRef.current = selected;
   const [initialOpenConversation] = useState(() => readChatsOpen());
@@ -482,13 +513,33 @@ export function ChatsView({
   const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
 
   const [draftText, setDraftText] = useState('');
-  const pendingSendRef = useRef<{key: string; clientOperationId: string} | null>(null);
-  const [sending, setSending] = useState(false);
   const [queuedSendingId, setQueuedSendingId] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const {pendingAttachments, setPendingAttachments, stageFiles} = useAttachmentStaging({
-    setError: setSendError,
-  });
+  const {pendingAttachments, setPendingAttachments, stageFiles, stagingAttachments} =
+    useAttachmentStaging({
+      setError: setSendError,
+    });
+  const sendQueueRef = useRef<
+    Array<{
+      target: ChatThreadTarget;
+      localId: string;
+      clientOperationId: string;
+      text: string;
+      attachments: PendingMessagePayload[];
+      botId?: string;
+      expectedRuntimeFence?: string | null;
+    }>
+  >([]);
+  const sendPumpRef = useRef(false);
+  const pendingActionsRef = useRef<Set<string>>(new Set());
+  const refreshTimersRef = useRef<number[]>([]);
+  useEffect(
+    () => () => {
+      for (const timer of refreshTimersRef.current) window.clearTimeout(timer);
+      refreshTimersRef.current = [];
+    },
+    [],
+  );
   useDraftPresence(draftText.trim().length > 0 || pendingAttachments.length > 0);
   const chatStreamRef = useRef<HTMLDivElement | null>(null);
   const filterBarRef = useRef<HTMLDivElement | null>(null);
@@ -608,6 +659,7 @@ export function ChatsView({
             orcaBotId: group.orcaBotId,
             bot: group.bot,
             needsSeen: Boolean(group.homeChat.unread),
+            preview: group.homeChat.preview,
           });
         } else {
           setSelected(null);
@@ -782,6 +834,10 @@ export function ChatsView({
         writeChatsCache(next, offlineHostsRef.current);
         return next;
       });
+      const active = activeSessionRef.current;
+      if (active && active.sessionId === sessionId && active.needsSeen) {
+        rememberSelectedThread({...active, needsSeen: false});
+      }
       if (shouldNotifyServer) {
         void fetchOkWithRetry(
           withLocaleParam(`./api/chats/${encodeURIComponent(sessionId)}/seen`, locale),
@@ -801,7 +857,16 @@ export function ChatsView({
   const {
     threadState,
     threadEntries,
+    threadPending,
+    threadServerQueued,
+    threadEntryKeys,
     setThreadEntries,
+    appendPendingMessage,
+    updatePendingMessage,
+    dismissPendingMessage,
+    dismissQueuedMessage,
+    readPendingMessage,
+    refreshThreadForTarget,
     threadFence,
     threadWorking,
     setThreadWorking,
@@ -814,12 +879,16 @@ export function ChatsView({
     closeThread,
     followBottom,
     preserveAfterLayout,
+    skeletonVisible,
+    setPrefetchThreads,
+    prefetchThreadNow,
   } = useChatThread<ChatEntry>({
     isActive,
     selected,
     streamRef: chatStreamRef,
     loadFailedTitle: t('loadFailedTitle'),
     onMarkSeen: markThreadSeen,
+    makePreviewEntry: previewChatEntry,
   });
 
   const resetThreadView = useCallback(() => {
@@ -830,11 +899,6 @@ export function ChatsView({
 
   useEffect(() => {
     if (selected || !chatsFetchDone) return;
-    if (groups.length === 0) {
-      setAdoptRestoredConversation(false);
-      setRestoringConversation(false);
-      return;
-    }
     const lastOpen = readLastOpenThread();
     if (lastOpen) {
       let match: {group: BotChatGroup; summary: BotThreadSummary} | null = null;
@@ -861,10 +925,48 @@ export function ChatsView({
           orcaBotId: group.orcaBotId,
           bot: group.bot,
           needsSeen: Boolean(summary.unread),
+          preview: summary.preview,
         });
         setRestoringConversation(false);
         return;
       }
+      const target = openConversationTarget;
+      if (
+        target &&
+        lastOpen === conversationMarker(target.hostId ?? 'local', target.sessionId)
+      ) {
+        const hostId = target.hostId ?? 'local';
+        const group = groups.find(
+          (entry) =>
+            entry.hostId === hostId &&
+            ((target.orcaBotId && entry.orcaBotId === target.orcaBotId) ||
+              entry.bot.name === target.bot),
+        );
+        const bot =
+          group?.bot ??
+          createBotProfile(target.bot, {
+            orcaBotId: target.orcaBotId ?? '',
+            hostId,
+            hostName: target.hostName,
+          });
+        setRoomSlideDir(1);
+        setSelected({
+          sessionId: target.sessionId,
+          title: target.title || group?.bot.name || target.bot,
+          isHome: false,
+          hostId,
+          orcaBotId: target.orcaBotId ?? group?.orcaBotId ?? '',
+          bot,
+          needsSeen: false,
+        });
+        setRestoringConversation(false);
+        return;
+      }
+    }
+    if (groups.length === 0) {
+      setAdoptRestoredConversation(false);
+      setRestoringConversation(false);
+      return;
     }
     setAdoptRestoredConversation(false);
     setRestoringConversation(false);
@@ -880,9 +982,24 @@ export function ChatsView({
         orcaBotId: firstGroup.orcaBotId,
         bot: firstGroup.bot,
         needsSeen: Boolean(firstGroup.homeChat.unread),
+        preview: firstGroup.homeChat.preview,
       });
     }
-  }, [chatsFetchDone, groups, isSplitView, resetThreadView, selected, sortedGroups]);
+  }, [
+    chatsFetchDone,
+    groups,
+    isSplitView,
+    openConversationTarget,
+    resetThreadView,
+    selected,
+    sortedGroups,
+  ]);
+
+  useEffect(() => {
+    if (loadState !== 'error' || !selected) return;
+    resetThreadView();
+    setSelected(null);
+  }, [loadState, resetThreadView, selected]);
 
   const closeMobileRoom = useCallback(
     (dir: 1 | -1 = 1) => {
@@ -890,10 +1007,14 @@ export function ChatsView({
       setSendError(null);
       setPendingAttachments([]);
       setAdoptRestoredConversation(false);
+      if (onReturnToSchedule) {
+        onReturnToSchedule();
+        return;
+      }
       closeThread();
       setSelected(null);
     },
-    [closeThread],
+    [closeThread, onReturnToSchedule],
   );
 
   const dismissClosingDialog = useCallback(() => {
@@ -943,8 +1064,20 @@ export function ChatsView({
       orcaBotId: group.orcaBotId,
       bot: group.bot,
       needsSeen: Boolean(summary.unread),
+      preview: summary.preview,
     });
   };
+
+  const targetFromSummary = (
+    group: BotChatGroup,
+    summary: BotThreadSummary,
+  ): ChatThreadTarget => ({
+    sessionId: summary.sessionId,
+    hostId: group.hostId,
+    orcaBotId: group.orcaBotId,
+    needsSeen: Boolean(summary.unread),
+    preview: summary.preview,
+  });
 
   const handleStartChat = async (group: BotChatGroup, isHome: boolean) => {
     if (Date.now() - lastSwipeAtRef.current < 260) return;
@@ -997,74 +1130,49 @@ export function ChatsView({
     void stageFiles(files);
   };
 
-  const handleSendMessage = async () => {
-    if (!selected || sending) return;
-    const trimmed = draftText.trim();
-    const staged = pendingAttachments;
-    if (!trimmed && staged.length === 0) return;
+  const scheduleThreadRefresh = (target: ChatThreadTarget) => {
+    const timer = window.setTimeout(() => {
+      refreshTimersRef.current = refreshTimersRef.current.filter((id) => id !== timer);
+      void refreshThreadForTarget(target, {silent: true});
+      void loadChats(true, true);
+    }, 900);
+    refreshTimersRef.current.push(timer);
+  };
 
-    setSending(true);
-    setSendError(null);
-    const boundaryBeforeSend = unreadBoundary;
-    setUnreadBoundary(null);
-    followBottom();
-    const optimisticId = `opt-${Date.now()}`;
-    const optimisticImages: ChatImageRef[] = staged.flatMap((a) =>
-      a.previewDataUrl ? [{url: a.previewDataUrl, alt: a.name}] : [],
-    );
-    const optimisticFiles: ChatFileRef[] = staged
-      .filter((a) => a.previewDataUrl === null)
-      .map((a) => ({name: a.name}));
-    setThreadEntries((prev) => [
-      ...prev,
-      {
-        id: optimisticId,
-        kind: 'message',
-        role: 'user',
-        ...(threadWorking ? {queued: true} : {}),
-        text: trimmed,
-        visuals: [],
-        ...(optimisticImages.length > 0 ? {images: optimisticImages} : {}),
-        ...(optimisticFiles.length > 0 ? {files: optimisticFiles} : {}),
-      },
-    ]);
-    const sendKey = [
-      selected.hostId,
-      selected.sessionId,
-      trimmed,
-      ...staged.map((att) => att.id),
-    ].join('\u0000');
-    const pendingSend =
-      pendingSendRef.current?.key === sendKey
-        ? pendingSendRef.current
-        : {key: sendKey, clientOperationId: createClientOperationId()};
-    pendingSendRef.current = pendingSend;
-    const clientOperationId = pendingSend.clientOperationId;
-    setDraftText('');
-    setPendingAttachments([]);
+  const pendingTargetOf = (item: PendingThreadEntry<ChatEntry>): ChatThreadTarget => ({
+    sessionId: item.sessionId,
+    hostId: item.hostId,
+    orcaBotId: item.orcaBotId,
+  });
 
+  const processSendTask = async (task: {
+    target: ChatThreadTarget;
+    localId: string;
+    clientOperationId: string;
+    text: string;
+    attachments: PendingMessagePayload[];
+    botId?: string;
+    expectedRuntimeFence?: string | null;
+  }) => {
     try {
       const resp = await window
         .fetch(
-          withLocaleParam(`./api/chats/${encodeURIComponent(selected.sessionId)}/send`, locale),
+          withLocaleParam(
+            `./api/chats/${encodeURIComponent(task.target.sessionId)}/send`,
+            locale,
+          ),
           {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
-              hostId: selected.hostId,
-              orcaBotId: selected.orcaBotId,
-              text: trimmed,
-              clientOperationId,
-              ...(staged.length > 0
-                ? {
-                    attachments: staged.map((a) => ({
-                      name: a.name,
-                      mimeType: a.mimeType,
-                      contentBase64: a.contentBase64,
-                    })),
-                  }
+              hostId: task.target.hostId,
+              orcaBotId: task.target.orcaBotId,
+              text: task.text,
+              clientOperationId: task.clientOperationId,
+              ...(task.attachments.length > 0 ? {attachments: task.attachments} : {}),
+              ...(task.expectedRuntimeFence
+                ? {expectedRuntimeFence: task.expectedRuntimeFence}
                 : {}),
-              expectedRuntimeFence: threadFence ?? undefined,
             }),
           },
         )
@@ -1076,74 +1184,267 @@ export function ChatsView({
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || t('sendFailedNetwork'));
       }
-      if (pendingSendRef.current?.clientOperationId === clientOperationId) {
-        pendingSendRef.current = null;
+      updatePendingMessage(task.target, task.localId, (item) =>
+        item.status === 'sending' ? {...item, status: 'queued', error: null} : item,
+      );
+      if (task.botId) {
+        bumpBotUse(task.botId, 2);
       }
-      bumpBotUse(selected.bot.id, 2);
-      setThreadWorking(true);
-      window.setTimeout(() => {
-        void refreshThread({silent: true});
-        void loadChats(true, true);
-      }, 900);
-    } catch (err) {
-      let arrived = false;
-      if (staged.length > 0) {
-        const fresh = await refreshThread({silent: true});
-        arrived = Boolean(
-          fresh?.submissions.some(
-            (submission) =>
-              submission.clientMessageId === clientOperationId &&
-              (submission.dispatchState === 'accepted' || submission.providerItemId !== null),
-          ),
-        );
-      }
-      if (arrived) {
-        if (pendingSendRef.current?.clientOperationId === clientOperationId) {
-          pendingSendRef.current = null;
-        }
-        bumpBotUse(selected.bot.id, 2);
+      if (
+        activeSessionRef.current?.sessionId === task.target.sessionId &&
+        activeSessionRef.current?.hostId === task.target.hostId
+      ) {
         setThreadWorking(true);
-        window.setTimeout(() => {
-          void refreshThread({silent: true});
-          void loadChats(true, true);
-        }, 900);
+      }
+      scheduleThreadRefresh(task.target);
+    } catch (err) {
+      await refreshThreadForTarget(task.target, {silent: true}).catch(() => undefined);
+      const current = readPendingMessage(task.target, task.localId);
+      if (!current || current.status !== 'sending') return;
+      const message = err instanceof Error ? err.message : t('sendFailedNetwork');
+      updatePendingMessage(task.target, task.localId, (item) =>
+        item.status === 'sending' ? {...item, status: 'failed', error: message} : item,
+      );
+    }
+  };
+
+  const pumpSendQueue = () => {
+    if (sendPumpRef.current) return;
+    sendPumpRef.current = true;
+    void (async () => {
+      try {
+        while (sendQueueRef.current.length > 0) {
+          const next = sendQueueRef.current.shift();
+          if (next) await processSendTask(next);
+        }
+      } finally {
+        sendPumpRef.current = false;
+        if (sendQueueRef.current.length > 0) pumpSendQueue();
+      }
+    })();
+  };
+
+  const enqueueSendTask = (task: {
+    target: ChatThreadTarget;
+    localId: string;
+    clientOperationId: string;
+    text: string;
+    attachments: PendingMessagePayload[];
+    botId?: string;
+    expectedRuntimeFence?: string | null;
+  }) => {
+    sendQueueRef.current.push(task);
+    pumpSendQueue();
+  };
+
+  const runPendingAction = async (key: string, action: () => Promise<void>) => {
+    if (pendingActionsRef.current.has(key)) return;
+    pendingActionsRef.current.add(key);
+    try {
+      await action();
+    } finally {
+      pendingActionsRef.current.delete(key);
+    }
+  };
+
+  const handleSendMessage = () => {
+    if (!selected || stagingAttachments) return;
+    const trimmed = draftText.trim();
+    const staged = pendingAttachments;
+    if (!trimmed && staged.length === 0) return;
+    setSendError(null);
+    setUnreadBoundary(null);
+    const target: ChatThreadTarget = {
+      sessionId: selected.sessionId,
+      hostId: selected.hostId,
+      orcaBotId: selected.orcaBotId,
+    };
+    const clientOperationId = createClientOperationId();
+    const localId = clientOperationId;
+    const optimisticImages: ChatImageRef[] = staged.flatMap((a) =>
+      a.previewDataUrl ? [{url: a.previewDataUrl, alt: a.name}] : [],
+    );
+    const optimisticFiles: ChatFileRef[] = staged
+      .filter((a) => a.previewDataUrl === null)
+      .map((a) => ({name: a.name}));
+    const optimisticEntry: ChatEntry = {
+      id: `pending-${localId}`,
+      kind: 'message',
+      role: 'user',
+      text: trimmed,
+      visuals: [],
+      ...(optimisticImages.length > 0 ? {images: optimisticImages} : {}),
+      ...(optimisticFiles.length > 0 ? {files: optimisticFiles} : {}),
+    };
+    const attachments: PendingMessagePayload[] = staged.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      contentBase64: a.contentBase64,
+    }));
+    appendPendingMessage(target, {
+      localId,
+      clientOperationId,
+      entry: optimisticEntry,
+      status: 'sending',
+      error: null,
+      queuedMessageId: null,
+      hostId: target.hostId,
+      orcaBotId: target.orcaBotId,
+      sessionId: target.sessionId,
+      text: trimmed,
+      attachments,
+    });
+    setDraftText('');
+    setPendingAttachments([]);
+    followBottom();
+    enqueueSendTask({
+      target,
+      localId,
+      clientOperationId,
+      text: trimmed,
+      attachments,
+      botId: selected.bot.id,
+      expectedRuntimeFence: threadFence ?? null,
+    });
+  };
+
+  const retryFailedPending = (item: PendingThreadEntry<ChatEntry>) =>
+    runPendingAction(item.localId, async () => {
+      const target = pendingTargetOf(item);
+      await refreshThreadForTarget(target, {silent: true}).catch(() => undefined);
+      const current = readPendingMessage(target, item.localId);
+      if (!current || current.status !== 'failed') return;
+      updatePendingMessage(target, item.localId, (pending) => ({
+        ...pending,
+        status: 'sending',
+        error: null,
+      }));
+      enqueueSendTask({
+        target,
+        localId: current.localId,
+        clientOperationId: current.clientOperationId,
+        text: current.text,
+        attachments: current.attachments,
+        botId:
+          activeSessionRef.current?.sessionId === current.sessionId
+            ? activeSessionRef.current.bot.id
+            : undefined,
+        expectedRuntimeFence:
+          activeSessionRef.current?.sessionId === current.sessionId
+            ? threadFence ?? null
+            : null,
+      });
+    });
+
+  const resendReturnedPending = (item: PendingThreadEntry<ChatEntry>) =>
+    runPendingAction(item.localId, async () => {
+      const target = pendingTargetOf(item);
+      await refreshThreadForTarget(target, {silent: true}).catch(() => undefined);
+      const current = readPendingMessage(target, item.localId);
+      if (!current || current.status !== 'returned') return;
+      dismissQueuedMessage(target, current.queuedMessageId);
+      const nextClientOperationId = createClientOperationId();
+      updatePendingMessage(target, item.localId, (pending) => ({
+        ...pending,
+        clientOperationId: nextClientOperationId,
+        status: 'sending',
+        error: null,
+        queuedMessageId: null,
+      }));
+      enqueueSendTask({
+        target,
+        localId: current.localId,
+        clientOperationId: nextClientOperationId,
+        text: current.text,
+        attachments: current.attachments,
+        botId:
+          activeSessionRef.current?.sessionId === current.sessionId
+            ? activeSessionRef.current.bot.id
+            : undefined,
+        expectedRuntimeFence:
+          activeSessionRef.current?.sessionId === current.sessionId
+            ? threadFence ?? null
+            : null,
+      });
+    });
+
+  const resendServerReturned = (entry: ChatEntry) => {
+    if (!selected || entry.kind !== 'message' || !entry.queuedMessageId) return;
+    const target: ChatThreadTarget = {
+      sessionId: selected.sessionId,
+      hostId: selected.hostId,
+      orcaBotId: selected.orcaBotId,
+    };
+    const queuedMessageId = entry.queuedMessageId;
+    return runPendingAction(`server:${entry.id}`, async () => {
+      await refreshThreadForTarget(target, {silent: true}).catch(() => undefined);
+      let attachments: PendingMessagePayload[];
+      try {
+        attachments = await attachmentPayloadsFromEntry(entry);
+      } catch {
+        setSendError(t('sendFailedNetwork'));
         return;
       }
-      setThreadEntries((prev) => prev.filter((e) => e.id !== optimisticId));
-      if (
-        boundaryBeforeSend &&
-        activeSessionRef.current?.sessionId === boundaryBeforeSend.sessionId
-      ) {
-        setUnreadBoundary(boundaryBeforeSend);
-      }
-      setDraftText(trimmed);
-      setPendingAttachments(staged);
-      setSendError(
-        `${t('sendFailedPrefix')}${err instanceof Error ? err.message : t('sendFailedNetwork')}`,
-      );
-    } finally {
-      setSending(false);
-    }
+      dismissQueuedMessage(target, queuedMessageId);
+      const clientOperationId = createClientOperationId();
+      const localId = clientOperationId;
+      const optimisticEntry: ChatEntry = {
+        id: `pending-${localId}`,
+        kind: 'message',
+        role: 'user',
+        text: entry.text,
+        visuals: [],
+        ...(entry.images && entry.images.length > 0 ? {images: entry.images} : {}),
+        ...(entry.files && entry.files.length > 0 ? {files: entry.files} : {}),
+      };
+      appendPendingMessage(target, {
+        localId,
+        clientOperationId,
+        entry: optimisticEntry,
+        status: 'sending',
+        error: null,
+        queuedMessageId: null,
+        hostId: target.hostId,
+        orcaBotId: target.orcaBotId,
+        sessionId: target.sessionId,
+        text: entry.text,
+        attachments,
+      });
+      enqueueSendTask({
+        target,
+        localId,
+        clientOperationId,
+        text: entry.text,
+        attachments,
+        botId: selected.bot.id,
+        expectedRuntimeFence: threadFence ?? null,
+      });
+    });
   };
 
   const handleSendQueuedMessage = async (entry: ChatEntry) => {
     if (!selected || queuedSendingId || entry.kind !== 'message' || !entry.queuedMessageId) return;
     const messageId = entry.queuedMessageId;
-    setQueuedSendingId(entry.id);
+    const target: ChatThreadTarget = {
+      sessionId: selected.sessionId,
+      hostId: selected.hostId,
+      orcaBotId: selected.orcaBotId,
+    };
+    setQueuedSendingId(messageId);
     setSendError(null);
     try {
       const resp = await window
         .fetch(
           withLocaleParam(
-            `./api/chats/${encodeURIComponent(selected.sessionId)}/queued-message-send`,
+            `./api/chats/${encodeURIComponent(target.sessionId)}/queued-message-send`,
             locale,
           ),
           {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
-              hostId: selected.hostId,
-              orcaBotId: selected.orcaBotId,
+              hostId: target.hostId,
+              orcaBotId: target.orcaBotId,
               messageId,
               expectedRuntimeFence: threadFence ?? undefined,
             }),
@@ -1157,24 +1458,15 @@ export function ChatsView({
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || t('sendFailedNetwork'));
       }
-      setThreadEntries((prev) =>
-        prev.map((item) =>
-          item.id === entry.id && item.kind === 'message'
-            ? {...item, queued: false, queuedMessageId: undefined}
-            : item,
-        ),
-      );
-      window.setTimeout(() => {
-        void refreshThread({silent: true});
-        void loadChats(true, true);
-      }, 900);
+      await refreshThreadForTarget(target, {silent: true}).catch(() => undefined);
+      scheduleThreadRefresh(target);
     } catch (err) {
       setSendError(
         `${t('sendFailedPrefix')}${err instanceof Error ? err.message : t('sendFailedNetwork')}`,
       );
-      void refreshThread({silent: true});
+      void refreshThreadForTarget(target, {silent: true});
     } finally {
-      setQueuedSendingId(null);
+      setQueuedSendingId((current) => (current === messageId ? null : current));
     }
   };
 
@@ -1209,6 +1501,50 @@ export function ChatsView({
     return out;
   }, [botFilter, expandedGroups, numericSubLimit, sortedGroups]);
 
+  const [isPageVisible, setIsPageVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
+  useEffect(() => {
+    const onVisibility = () =>
+      setIsPageVisible(typeof document === 'undefined' || document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!isActive || loadState !== 'ready' || !isPageVisible || isMobileRoomOpen) {
+      setPrefetchThreads(false);
+      return;
+    }
+    const targets: ChatThreadTarget[] = [];
+    const seen = new Set<string>();
+    const add = (group: BotChatGroup, summary: BotThreadSummary | null) => {
+      if (!summary) return;
+      const key = `${group.hostId}\n${summary.sessionId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push(targetFromSummary(group, summary));
+    };
+    for (const entry of visibleThreadEntries) {
+      if (entry.summary?.unread) add(entry.group, entry.summary);
+    }
+    let topCount = 0;
+    for (const entry of visibleThreadEntries) {
+      if (!entry.summary) continue;
+      add(entry.group, entry.summary);
+      topCount += 1;
+      if (topCount >= 3) break;
+    }
+    setPrefetchThreads(true, targets);
+  }, [
+    isActive,
+    isMobileRoomOpen,
+    isPageVisible,
+    loadState,
+    setPrefetchThreads,
+    visibleThreadEntries,
+  ]);
+
   useEffect(() => {
     if (!isActive || !boardCommandsRef) return;
     const selectThreadDirect = (group: BotChatGroup, summary: BotThreadSummary | null) => {
@@ -1229,6 +1565,7 @@ export function ChatsView({
         orcaBotId: group.orcaBotId,
         bot: group.bot,
         needsSeen: Boolean(summary.unread),
+        preview: summary.preview,
       });
       shellRef.current
         ?.querySelector<HTMLElement>(`[data-session-id="${summary.sessionId}"]`)
@@ -1387,6 +1724,11 @@ export function ChatsView({
                 ]
                   .filter(Boolean)
                   .join(' ')}
+                onPointerDown={
+                  isPreview || !group.homeChat
+                    ? undefined
+                    : () => prefetchThreadNow(targetFromSummary(group, group.homeChat!))
+                }
                 onClick={
                   isPreview
                     ? undefined
@@ -1445,7 +1787,12 @@ export function ChatsView({
                             .filter(Boolean)
                             .join(' ')}
                           onPointerDown={
-                            isPreview ? undefined : (e) => startSubchatLongPress(e, group, sub)
+                            isPreview
+                              ? undefined
+                              : (e) => {
+                                  prefetchThreadNow(targetFromSummary(group, sub));
+                                  startSubchatLongPress(e, group, sub);
+                                }
                           }
                           onPointerMove={isPreview ? undefined : moveSubchatLongPress}
                           onPointerUp={isPreview ? undefined : endSubchatLongPress}
@@ -1534,6 +1881,201 @@ export function ChatsView({
     );
   };
 
+  const renderUserMessageRow = (
+    entry: ChatEntry,
+    options: {
+      rowKey: string;
+      status?: 'sending' | 'queued' | 'failed' | 'returned' | 'delivered' | null;
+      error?: string | null;
+      queuedMessageId?: string | null;
+      pendingItem?: PendingThreadEntry<ChatEntry> | null;
+      serverQueuedEntry?: ChatEntry | null;
+    },
+  ): ReactNode => {
+    if (entry.kind !== 'message') return null;
+    const status = options.status ?? null;
+    const queuedMessageId = options.queuedMessageId ?? null;
+    const pendingItem = options.pendingItem ?? null;
+    const serverQueuedEntry = options.serverQueuedEntry ?? null;
+    const dashed =
+      status === 'queued' || status === 'failed' || status === 'returned';
+    const statusMeta = (() => {
+      if (!status) return null;
+      if (status === 'delivered') {
+        return (
+          <div className="chat-queued-meta">
+            <span className="chat-queued-label">
+              <Clock size={11} aria-hidden="true" />
+              <span>{t('deliveredBadge')}</span>
+            </span>
+          </div>
+        );
+      }
+      if (status === 'sending') {
+        return (
+          <div className="chat-queued-meta">
+            <span className="chat-queued-label">
+              <Clock size={11} aria-hidden="true" />
+              <span>{t('sending')}</span>
+            </span>
+          </div>
+        );
+      }
+      if (status === 'queued') {
+        const syntheticEntry: ChatEntry =
+          entry.kind === 'message' && entry.queuedMessageId === queuedMessageId
+            ? entry
+            : {...entry, queued: true, queuedMessageId: queuedMessageId ?? undefined};
+        return (
+          <div className="chat-queued-meta">
+            <span className="chat-queued-label">
+              <Clock size={11} aria-hidden="true" />
+              <span>{t('queuedBadge')}</span>
+            </span>
+            {threadQueuedSendSupported && queuedMessageId && (
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                disabled={queuedSendingId !== null}
+                aria-label={queuedSendAriaLabel(syntheticEntry)}
+                onClick={() => void handleSendQueuedMessage(syntheticEntry)}>
+                {queuedSendingId === queuedMessageId ? (
+                  <>
+                    <span className="icon-spin">
+                      <LoaderCircle size={12} aria-hidden="true" />
+                    </span>
+                    <span>{t('sending')}</span>
+                  </>
+                ) : (
+                  <span>{t('sendQueuedNow')}</span>
+                )}
+              </button>
+            )}
+          </div>
+        );
+      }
+      if (status === 'failed') {
+        return (
+          <div className="chat-queued-meta">
+            <span className="chat-queued-label">
+              <Clock size={11} aria-hidden="true" />
+              <span>
+                {t('sendFailedPrefix')}
+                {options.error || t('sendFailedNetwork')}
+              </span>
+            </span>
+            {pendingItem && (
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                onClick={() => void retryFailedPending(pendingItem)}>
+                <span>{t('resendMessage')}</span>
+              </button>
+            )}
+          </div>
+        );
+      }
+      return (
+        <div className="chat-queued-meta">
+          <span className="chat-queued-label">
+            <Clock size={11} aria-hidden="true" />
+            <span>{t('returnedBadge')}</span>
+          </span>
+          <span>{options.error || t('returnedReasonUnknown')}</span>
+          {pendingItem ? (
+            <span className="chat-queued-actions">
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                onClick={() => void resendReturnedPending(pendingItem)}>
+                <span>{t('resendReturnedMessage')}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                onClick={() =>
+                  dismissPendingMessage(pendingTargetOf(pendingItem), pendingItem.localId)
+                }>
+                <span>{t('deletePendingMessage')}</span>
+              </button>
+            </span>
+          ) : serverQueuedEntry ? (
+            <span className="chat-queued-actions">
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                onClick={() => void resendServerReturned(serverQueuedEntry)}>
+                <span>{t('resendReturnedMessage')}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-queued-send-btn"
+                onClick={() => {
+                  if (!selected) return;
+                  const qid =
+                    serverQueuedEntry.kind === 'message'
+                      ? serverQueuedEntry.queuedMessageId
+                      : undefined;
+                  if (!qid) return;
+                  dismissQueuedMessage(
+                    {
+                      sessionId: selected.sessionId,
+                      hostId: selected.hostId,
+                      orcaBotId: selected.orcaBotId,
+                    },
+                    qid,
+                  );
+                }}>
+                <span>{t('deletePendingMessage')}</span>
+              </button>
+            </span>
+          ) : null}
+        </div>
+      );
+    })();
+    return (
+      <div
+        key={options.rowKey}
+        data-entry-id={entry.id}
+        className="chat-msg-row chat-msg-row-user">
+        <div
+          className={
+            dashed
+              ? 'chat-bubble chat-bubble-user chat-bubble-user-queued'
+              : 'chat-bubble chat-bubble-user'
+          }>
+          {entry.images && entry.images.length > 0 && (
+            <div className="chat-entry-images">
+              {entry.images.map((img, idx) => (
+                <RetryableImage
+                  key={`${entry.id}-img-${idx}`}
+                  src={img.url}
+                  alt={img.alt}
+                  loading="lazy"
+                  className="chat-entry-image"
+                />
+              ))}
+            </div>
+          )}
+          {entry.files && entry.files.length > 0 && (
+            <div className="chat-entry-files">
+              {entry.files.map((f, idx) => (
+                <span key={`${entry.id}-file-${idx}`} className="chat-entry-file-chip">
+                  <FileText size={14} aria-hidden="true" />
+                  <span>{f.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {entry.text && (
+            <div className="chat-user-text">{renderInlineMarkdown(entry.text)}</div>
+          )}
+          {statusMeta}
+        </div>
+      </div>
+    );
+  };
+
   const renderRoomContent = (active: SelectedThread, showBack: boolean) => {
     const activeGroup = groups.find(
       (g) => g.hostId === active.hostId && g.orcaBotId === active.orcaBotId,
@@ -1604,9 +2146,10 @@ export function ChatsView({
                       ? 'chat-open-tab-chip chat-open-tab-chip-active'
                       : 'chat-open-tab-chip'
                   }
-                  onPointerDown={
-                    th.isHome ? undefined : (e) => startSubchatLongPress(e, activeGroup, th)
-                  }
+                  onPointerDown={(e) => {
+                    prefetchThreadNow(targetFromSummary(activeGroup, th));
+                    if (!th.isHome) startSubchatLongPress(e, activeGroup, th);
+                  }}
                   onPointerMove={th.isHome ? undefined : moveSubchatLongPress}
                   onPointerUp={th.isHome ? undefined : endSubchatLongPress}
                   onPointerCancel={th.isHome ? undefined : clearLongPress}
@@ -1638,17 +2181,19 @@ export function ChatsView({
           role="log"
           aria-label={t('chatHistoryAria')}>
           {threadState === 'loading' && threadEntries.length === 0 ? (
-            <div className="skeleton-list">
-              {[0, 1].map((idx) => (
-                <div key={idx} className="skeleton-row">
-                  <Skeleton width={28} height={28} radius="rounded" index={idx} />
-                  <div className="skeleton-lines">
-                    <Skeleton width="76%" height={16} radius={4} index={idx} />
-                    <Skeleton width="48%" height={14} radius={4} index={idx} />
+            skeletonVisible ? (
+              <div className="skeleton-list">
+                {[0, 1].map((idx) => (
+                  <div key={idx} className="skeleton-row">
+                    <Skeleton width={28} height={28} radius="rounded" index={idx} />
+                    <div className="skeleton-lines">
+                      <Skeleton width="76%" height={16} radius={4} index={idx} />
+                      <Skeleton width="48%" height={14} radius={4} index={idx} />
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : null
           ) : threadState === 'error' ? (
             <div className="live-fatal-state" role="alert">
               <Icon icon="warning" size="md" color="warning" />
@@ -1660,13 +2205,41 @@ export function ChatsView({
                 onClick={() => void refreshThread()}
               />
             </div>
-          ) : threadEntries.length === 0 ? (
+          ) : threadEntries.length === 0 &&
+            threadPending.length === 0 &&
+            threadServerQueued.length === 0 ? (
             <div className="chat-empty-thread">
               <p className="empty-sub">{t('emptyThreadHint', {bot: active.bot.name})}</p>
             </div>
           ) : (
-            threadEntries.map((entry) => {
-              const entryNode = (() => {
+            (() => {
+              const streamItems: ReactNode[] = [];
+              for (const entry of threadEntries) {
+                if (
+                  unreadBoundary?.sessionId === active.sessionId &&
+                  unreadBoundary.entryId === entry.id
+                ) {
+                  streamItems.push(
+                    <div
+                      key={`unread-${entry.id}`}
+                      data-unread-divider="true"
+                      className="chat-unread-divider"
+                      role="separator"
+                      aria-label={t('unreadDividerLabel')}>
+                      <span className="chat-unread-divider-label">NEW</span>
+                    </div>,
+                  );
+                }
+                if (entry.kind === 'message' && entry.role === 'user') {
+                  const mappedKey = threadEntryKeys[entry.id];
+                  streamItems.push(
+                    renderUserMessageRow(entry, {
+                      rowKey: mappedKey ?? entry.id,
+                      status: mappedKey ? 'delivered' : null,
+                    }),
+                  );
+                  continue;
+                }
                 if (entry.kind === 'activity') {
                   const steps = entry.steps ?? [];
                   const canExpand = steps.length > 0;
@@ -1675,13 +2248,14 @@ export function ChatsView({
                     entry.tools.length > 0 ? ` · ${entry.tools.join(', ')}` : ''
                   }`;
                   if (!canExpand) {
-                    return (
+                    streamItems.push(
                       <div key={entry.id} className="chat-activity-chip">
                         <span>{summaryText}</span>
-                      </div>
+                      </div>,
                     );
+                    continue;
                   }
-                  return (
+                  streamItems.push(
                     <div key={entry.id} className="chat-activity-block">
                       <button
                         type="button"
@@ -1718,86 +2292,19 @@ export function ChatsView({
                           ))}
                         </ol>
                       )}
-                    </div>
+                    </div>,
                   );
+                  continue;
                 }
                 if (entry.kind === 'mail') {
-                  return (
+                  streamItems.push(
                     <div key={entry.id} className="chat-mail-chip">
                       <span>{entry.summary}</span>
-                    </div>
+                    </div>,
                   );
+                  continue;
                 }
-                if (entry.role === 'user') {
-                  return (
-                    <div
-                      key={entry.id}
-                      data-entry-id={entry.id}
-                      className="chat-msg-row chat-msg-row-user">
-                      <div
-                        className={
-                          entry.queued
-                            ? 'chat-bubble chat-bubble-user chat-bubble-user-queued'
-                            : 'chat-bubble chat-bubble-user'
-                        }>
-                        {entry.images && entry.images.length > 0 && (
-                          <div className="chat-entry-images">
-                            {entry.images.map((img, idx) => (
-                              <RetryableImage
-                                key={`${entry.id}-img-${idx}`}
-                                src={img.url}
-                                alt={img.alt}
-                                loading="lazy"
-                                className="chat-entry-image"
-                              />
-                            ))}
-                          </div>
-                        )}
-                        {entry.files && entry.files.length > 0 && (
-                          <div className="chat-entry-files">
-                            {entry.files.map((f, idx) => (
-                              <span key={`${entry.id}-file-${idx}`} className="chat-entry-file-chip">
-                                <FileText size={14} aria-hidden="true" />
-                                <span>{f.name}</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {entry.text && (
-                          <div className="chat-user-text">{renderInlineMarkdown(entry.text)}</div>
-                        )}
-                        {entry.queued && (
-                          <div className="chat-queued-meta">
-                            <span className="chat-queued-label">
-                              <Clock size={11} aria-hidden="true" />
-                              <span>{t('queuedBadge')}</span>
-                            </span>
-                            {threadQueuedSendSupported && entry.queuedMessageId && (
-                              <button
-                                type="button"
-                                className="chat-queued-send-btn"
-                                disabled={queuedSendingId !== null}
-                                aria-label={queuedSendAriaLabel(entry)}
-                                onClick={() => void handleSendQueuedMessage(entry)}>
-                                {queuedSendingId === entry.id ? (
-                                  <>
-                                    <span className="icon-spin">
-                                      <LoaderCircle size={12} aria-hidden="true" />
-                                    </span>
-                                    <span>{t('sending')}</span>
-                                  </>
-                                ) : (
-                                  <span>{t('sendQueuedNow')}</span>
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                }
-                return (
+                streamItems.push(
                   <div
                     key={entry.id}
                     data-entry-id={entry.id}
@@ -1831,25 +2338,43 @@ export function ChatsView({
                         />
                       ))}
                     </div>
-                  </div>
+                  </div>,
                 );
-              })();
-              return (
-                <Fragment key={entry.id}>
-                  {unreadBoundary?.sessionId === active.sessionId &&
-                    unreadBoundary.entryId === entry.id && (
-                      <div
-                        data-unread-divider="true"
-                        className="chat-unread-divider"
-                        role="separator"
-                        aria-label={t('unreadDividerLabel')}>
-                        <span className="chat-unread-divider-label">NEW</span>
-                      </div>
-                    )}
-                  {entryNode}
-                </Fragment>
-              );
-            })
+              }
+              if (threadPending.length > 0 || threadServerQueued.length > 0) {
+                streamItems.push(
+                  <div key="__pending_heading__" className="chat-pending-heading">
+                    {t('pendingSectionTitle')}
+                  </div>,
+                );
+              }
+              for (const item of threadPending) {
+                if (item.entry.kind !== 'message') continue;
+                streamItems.push(
+                  renderUserMessageRow(item.entry, {
+                    rowKey: item.localId,
+                    status: item.status,
+                    error: item.error ?? null,
+                    queuedMessageId: item.queuedMessageId ?? null,
+                    pendingItem: item,
+                  }),
+                );
+              }
+              for (const entry of threadServerQueued) {
+                if (entry.kind !== 'message') continue;
+                const returned = entry.queuedState === 'returned';
+                streamItems.push(
+                  renderUserMessageRow(entry, {
+                    rowKey: entry.id,
+                    status: returned ? 'returned' : 'queued',
+                    error: returned ? entry.returnedReason ?? null : null,
+                    queuedMessageId: entry.queuedMessageId ?? null,
+                    serverQueuedEntry: entry,
+                  }),
+                );
+              }
+              return streamItems;
+            })()
           )}
         </div>
 
@@ -1874,7 +2399,6 @@ export function ChatsView({
           )}
           <div className="chat-composer-row">
             <AttachmentPickerButton
-              disabled={sending}
               onFiles={(files) => void stageFiles(files)}
             />
             <RichComposerInput
@@ -1882,7 +2406,6 @@ export function ChatsView({
               ariaLabel={t('sendMessageToBotAria')}
               className="chat-composer-input"
               value={draftText}
-              disabled={sending}
               placeholder={t('sendMessagePlaceholder', {bot: active.bot.name})}
               onChange={setDraftText}
               onPasteFiles={(files) => void stageFiles(files)}
@@ -1898,7 +2421,7 @@ export function ChatsView({
                     : t('voiceStartAria')
               }
               aria-pressed={voiceState === 'recording'}
-              disabled={sending || voiceState === 'transcribing'}
+              disabled={voiceState === 'transcribing'}
               className={
                 voiceState === 'recording'
                   ? 'composer-mic-btn composer-mic-btn-recording'
@@ -1919,7 +2442,9 @@ export function ChatsView({
               type="button"
               aria-label={t('sendMessageBtnAria')}
               className="composer-send-btn"
-              disabled={sending || (!draftText.trim() && pendingAttachments.length === 0)}
+              disabled={
+                stagingAttachments || (!draftText.trim() && pendingAttachments.length === 0)
+              }
               onClick={() => void handleSendMessage()}>
               <AnimatedIcon icon={SendIcon} size={16} />
             </button>

@@ -17,7 +17,7 @@ const NAV_SHORTCUTS: readonly ShortcutEntry[] = [
   {keys: ['j', 'k'], labelKey: 'kbMoveRow'},
   {keys: ['g g', 'G'], labelKey: 'kbMoveEdge'},
   {keys: ['[', ']'], labelKey: 'kbCycleBot'},
-  {keys: ['1', '2', '3'], labelKey: 'kbSwitchTab'},
+  {keys: ['1', '2', '3', '4'], labelKey: 'kbSwitchTab'},
   {keys: ['Ctrl+d', 'Ctrl+u'], labelKey: 'kbScrollPane'},
 ];
 

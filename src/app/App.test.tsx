@@ -4,9 +4,12 @@ import {act, fireEvent, render, screen, waitFor, within} from '@testing-library/
 import userEvent from '@testing-library/user-event';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {BOT_ORDER_KEY} from '../features/inbox/botOrder';
+import {resetChatThreadCacheForTests} from '../features/chats/useChatThread';
+import {conversationMarker, entryMarker, scheduleMarker} from '../features/shared/viewState';
 import {App} from './App';
 
 beforeEach(() => {
+  resetChatThreadCacheForTests();
   localStorage.clear();
   window.history.replaceState({}, '', '/?lang=ja');
 });
@@ -507,6 +510,70 @@ describe('Orca Bot Chat UI', () => {
     expect(await screen.findByText('この内容で進めてよいですか？')).toBeTruthy();
     expect(screen.getAllByText('対応待ち').length).toBeGreaterThanOrEqual(1);
     expect(listUrls[0]).toBe('./api/inbox?lang=ja');
+  });
+
+  it('migrates old-shape settings on first open and keeps Japanese on an existing device', async () => {
+    window.history.replaceState({}, '', '/');
+    vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('ja-JP');
+    vi.spyOn(window.navigator, 'languages', 'get').mockReturnValue(['ja-JP', 'en-US']);
+    window.localStorage.setItem('legacy:ui:font-size', 'sm');
+    window.localStorage.setItem('legacy:inbox:open-style', 'sheet');
+    window.localStorage.setItem('legacy:ui:usage-cache:v2', '{"providers":[],"dailyUsage":null}');
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      return jsonRes({ok: true});
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('この内容で進めてよいですか？')).toBeTruthy();
+    expect(window.localStorage.getItem('orca-bot-chat:font-size')).toBe('sm');
+    expect(window.localStorage.getItem('orca-bot-chat:open-style')).toBe('sheet');
+    expect(window.localStorage.getItem('orca-bot-chat:usage-cache:v2')).toBe(
+      '{"providers":[],"dailyUsage":null}',
+    );
+    expect(window.localStorage.getItem('orca-bot-chat:lang')).toBe('ja');
+    expect(window.localStorage.getItem('legacy:ui:font-size')).toBeNull();
+    expect(window.localStorage.getItem('legacy:inbox:open-style')).toBeNull();
+    expect(screen.getAllByText('対応待ち').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('keeps English on an existing device with an English browser', async () => {
+    window.history.replaceState({}, '', '/');
+    vi.spyOn(window.navigator, 'language', 'get').mockReturnValue('en-US');
+    vi.spyOn(window.navigator, 'languages', 'get').mockReturnValue(['en-US']);
+    window.localStorage.setItem('legacy:ui:font-size', 'sm');
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      return jsonRes({ok: true});
+    });
+
+    render(<App />);
+
+    expect((await screen.findAllByText('Needs You')).length).toBeGreaterThanOrEqual(1);
+    expect(window.localStorage.getItem('orca-bot-chat:lang')).toBe('en');
+    expect(window.localStorage.getItem('orca-bot-chat:font-size')).toBe('sm');
+    expect(screen.queryByText('対応待ち')).toBeNull();
+  });
+
+  it('migrates a saved language from old-shape settings', async () => {
+    window.history.replaceState({}, '', '/');
+    window.localStorage.setItem('legacy:ui:lang', 'en');
+    window.localStorage.setItem('legacy:ui:chat-sort', 'fixed');
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      return jsonRes({ok: true});
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('この内容で進めてよいですか？')).toBeTruthy();
+    expect(window.localStorage.getItem('orca-bot-chat:lang')).toBe('en');
+    expect(window.localStorage.getItem('orca-bot-chat:chat-sort')).toBe('fixed');
+    expect((await screen.findAllByText('Needs You')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('対応待ち')).toBeNull();
   });
 
   it('Before connecting, show exactly one command, then bots after reload', async () => {
@@ -5868,6 +5935,81 @@ describe('Orca Bot Chat UI', () => {
     await waitFor(() => expect(overlayLayerCount(window.history.state)).toBe(1));
   });
 
+  it('shows Needs You attached files as cards: PDF opens in a new tab, other files download, and missing or unavailable files stay unclickable', async () => {
+    const BASE = {testBase: 'inbox-file-cards'};
+    window.history.pushState(BASE, '', '/?lang=ja');
+    const payload = {
+      ...SAMPLE_LIVE_PAYLOAD,
+      items: [
+        {
+          uid: 'live-files',
+          number: 622,
+          botId: 'Atlas',
+          orcaBotId: 'bot-atlas',
+          project: '添付',
+          title: '添付ファイル確認',
+          questionId: 'e622',
+          question: '添付ファイルを確認してください',
+          summary: '添付の要約',
+          fullContext: '添付の背景',
+          options: [{label: '確認しました'}],
+          links: [],
+          images: [],
+          files: [
+            {name: 'report.pdf', size: 2048, url: './api/items/live-files/files/0'},
+            {name: 'notes.csv', size: 1536, url: './api/items/live-files/files/1'},
+            {name: 'page.html', size: 512, url: './api/items/live-files/files/2'},
+            {name: 'gone.pdf', missing: true},
+            {name: 'remote.pdf', unavailable: true},
+          ],
+          updatedAtMinutesAgo: 1,
+          updatedLabel: '1分前',
+          unread: false,
+          status: 'needs_you',
+        },
+      ],
+    };
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/inbox')) return jsonRes(payload);
+      return jsonRes({ok: true});
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByText('添付ファイル確認'));
+
+    const pdfLink = await screen.findByRole('link', {name: /report\.pdf/});
+    expect(pdfLink.getAttribute('href')).toBe('./api/items/live-files/files/0');
+    expect(pdfLink.getAttribute('target')).toBe('_blank');
+    expect(pdfLink.getAttribute('rel')).toContain('noopener');
+    expect(pdfLink.hasAttribute('download')).toBe(false);
+    expect(screen.getByText('2 KB')).toBeTruthy();
+
+    const csvLink = screen.getByRole('link', {name: /notes\.csv/});
+    expect(csvLink.getAttribute('href')).toBe('./api/items/live-files/files/1');
+    expect(csvLink.getAttribute('download')).toBe('notes.csv');
+    expect(csvLink.getAttribute('target')).toBeNull();
+    expect(within(csvLink).getByText('1.5 KB')).toBeTruthy();
+
+    const htmlLink = screen.getByRole('link', {name: /page\.html/});
+    expect(htmlLink.getAttribute('download')).toBe('page.html');
+    expect(within(htmlLink).getByText('512 B')).toBeTruthy();
+
+    const goneCard = screen.getByText('gone.pdf').closest('.attachment-file-card') as HTMLElement;
+    expect(goneCard).toBeTruthy();
+    expect(goneCard.tagName).not.toBe('A');
+    expect(goneCard.tagName).not.toBe('BUTTON');
+    expect(goneCard.getAttribute('href')).toBeNull();
+    expect(within(goneCard).getByText('見つかりません')).toBeTruthy();
+    expect(screen.queryByRole('link', {name: /gone\.pdf/})).toBeNull();
+
+    const remoteCard = screen.getByText('remote.pdf').closest('.attachment-file-card') as HTMLElement;
+    expect(remoteCard).toBeTruthy();
+    expect(remoteCard.tagName).not.toBe('A');
+    expect(within(remoteCard).getByText('この端末では開けません')).toBeTruthy();
+    expect(screen.queryByRole('link', {name: /remote\.pdf/})).toBeNull();
+  });
+
   it('switching top tabs during a slow mobile GET does not remount the room and keeps bottom/unread positions', async () => {
     const scrollCalls: Array<{el: Element; arg: unknown}> = [];
     const proto = Element.prototype as unknown as {scrollIntoView?: (arg?: unknown) => void};
@@ -7280,17 +7422,17 @@ describe('Orca Bot Chat UI', () => {
         holdNext = true;
         await user.click(activeChip!);
         await waitFor(() => expect(threadGets).toBe(getsBefore + 1));
-        expect(screen.queryByText(/返事 3 本文/)).toBeNull();
+        expect(screen.getByText(/返事 3 本文/)).toBeTruthy();
+        expect(document.querySelector('.skeleton-list')).toBeNull();
         await user.click(screen.getByRole('button', {name: '会話を更新'}));
         await pause(30);
         expect(threadGets).toBe(getsBefore + 1);
-        chatStream().scrollTop = 0;
         await act(async () => {
           releaseThread?.();
           await Promise.resolve();
         });
         await waitFor(() => expect(screen.getByText(/返事 3 本文/)).toBeTruthy());
-        await waitFor(() => expect(chatStream().scrollTop).toBe(430));
+        expect(chatStream().scrollTop).toBe(430);
         const after = firstVisibleRow()!;
         expect(after.text).toBe(before.text);
         expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(8);
@@ -7669,12 +7811,14 @@ describe('Orca Bot Chat UI', () => {
 
     expect(await screen.findByText('送れませんでした: 通信エラー')).toBeTruthy();
     expect(screen.queryByText('読み込めませんでした')).toBeNull();
-    expect(screen.getByLabelText('ボットへメッセージを送る').textContent).toContain('進めて');
+    expect(screen.getByText('進めて')).toBeTruthy();
+    expect(screen.getByLabelText('ボットへメッセージを送る').textContent).not.toContain('進めて');
 
-    await user.click(screen.getByRole('button', {name: 'メッセージを送信'}));
+    await user.click(screen.getByRole('button', {name: 'もう一度送る'}));
     await waitFor(() => expect(sendCalls).toBe(2));
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.getByText('送れませんでした: 通信エラー')).toBeTruthy();
+    expect(screen.getAllByText('進めて')).toHaveLength(1);
     expect(screen.queryByText(/Failed to fetch/)).toBeNull();
   });
 
@@ -8038,13 +8182,13 @@ describe('#84 chat send identity and compositions', () => {
     await user.type(composer, '進めて');
     await user.click(screen.getByRole('button', {name: 'メッセージを送信'}));
     expect(await screen.findByText('送れませんでした: 通信エラー')).toBeTruthy();
-    await waitFor(() => expect(composer.textContent).toContain('進めて'));
+    expect(composer.textContent).toBe('');
 
-    await user.click(screen.getByRole('button', {name: 'メッセージを送信'}));
+    await user.click(screen.getByRole('button', {name: 'もう一度送る'}));
     await waitFor(() => expect(sentBodies).toHaveLength(2));
     expect(String(sentBodies[0]?.clientOperationId)).toMatch(/^\d{13}-[0-9a-f]{32}$/);
     expect(sentBodies[1]?.clientOperationId).toBe(sentBodies[0]?.clientOperationId);
-    await waitFor(() => expect(composer.textContent).toBe(''));
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
 
     await user.type(composer, '進めて2');
     await user.click(screen.getByRole('button', {name: 'メッセージを送信'}));
@@ -8086,11 +8230,25 @@ describe('#84 chat send identity and compositions', () => {
           firstUnreadEntryId: null,
           entries:
             threadCalls > 1 && arrivedId
-              ? [{id: 'p1', kind: 'message', role: 'user', text: '添付送信', visuals: []}]
+              ? [
+                  {
+                    id: `orca:${arrivedId}`,
+                    kind: 'message',
+                    role: 'user',
+                    text: '添付送信',
+                    visuals: [],
+                  },
+                ]
               : [],
           submissions:
             threadCalls > 1 && arrivedId
-              ? [{clientMessageId: arrivedId, dispatchState: 'accepted', providerItemId: 'p1'}]
+              ? [
+                  {
+                    clientMessageId: arrivedId,
+                    dispatchState: 'accepted',
+                    providerItemId: 'claude:sess-attach:p1',
+                  },
+                ]
               : [],
         };
       },
@@ -8107,6 +8265,8 @@ describe('#84 chat send identity and compositions', () => {
     await waitFor(() => expect(sentBodies).toHaveLength(1));
     expect(String(sentBodies[0]?.clientOperationId)).toMatch(/^\d{13}-[0-9a-f]{32}$/);
     await waitFor(() => expect(threadCalls).toBeGreaterThanOrEqual(2));
+    expect(await screen.findByText('届いた')).toBeTruthy();
+    expect(screen.queryByText('送信待ち')).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByText(/送れませんでした/)).toBeNull();
     expect(composer.textContent).toBe('');
@@ -8676,5 +8836,1886 @@ describe('#94 view restore across reload', () => {
     window.history.replaceState({}, '', '/?lang=ja&uid=live-569');
     render(<App />);
     expect(await screen.findByRole('button', {name: /^ログイン完了/})).toBeTruthy();
+  });
+});
+
+describe('#1 schedule tab and view restore', () => {
+  type SchedulePayload = {
+    ok: true;
+    mode: 'demo';
+    demo: true;
+    updatedAt: number;
+    running: Array<{
+      id: string;
+      title: string;
+      repo: string;
+      bot: string | null;
+      hostId: string;
+      hostName: string;
+      startedAt: number;
+    }>;
+    once: Array<{
+      id: string;
+      title: string;
+      prompt: string;
+      repo: string;
+      bot: string | null;
+      hostId: string;
+      hostName: string;
+      dueAt: number;
+      nextRunAt: null;
+      enabled: boolean;
+      timezone: null;
+    }>;
+    recurring: never[];
+    offlineHosts: string[];
+    bots?: Record<
+      string,
+      {
+        id: string;
+        orcaBotId: string;
+        hostId: string;
+        hostName: string;
+        name: string;
+        role: string;
+        monogram: string;
+        toneClass: string;
+        avatarUrl?: string;
+      }
+    >;
+  };
+
+  const schedulePayload = (now: number): SchedulePayload => ({
+    ok: true,
+    mode: 'demo',
+    demo: true,
+    updatedAt: now,
+    running: [
+      {
+        id: 'run-1',
+        title: '実行中の確認',
+        repo: 'sample-repo',
+        bot: 'Atlas',
+        hostId: 'local',
+        hostName: 'local',
+        startedAt: now - 60_000,
+      },
+    ],
+    once: [
+      {
+        id: 'auto-1',
+        title: '予定の確認',
+        prompt: '予約の本文です',
+        repo: 'sample-repo',
+        bot: 'Atlas',
+        hostId: 'work-laptop',
+        hostName: 'work-laptop',
+        dueAt: now + 3_600_000,
+        nextRunAt: null,
+        enabled: true,
+        timezone: null,
+      },
+    ],
+    recurring: [],
+    offlineHosts: [],
+  });
+
+  const mockScheduleFetch = (payload: SchedulePayload) => {
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/schedule')) return jsonRes(payload);
+      return jsonRes({ok: true});
+    });
+  };
+
+  it('adds a fourth footer tab, restores an open reservation within two hours with hashed markers only, and resets after two hours on reload', async () => {
+    const now = Date.now();
+    const payload = schedulePayload(now);
+    const marker = scheduleMarker('work-laptop', 'auto-1');
+    window.localStorage.setItem(
+      'orca-bot-chat:view-state:v1',
+      JSON.stringify({
+        version: 1,
+        activeTab: 'schedule',
+        lastVisibleAt: now - 1000,
+        schedule: {open: marker},
+      }),
+    );
+    mockScheduleFetch(payload);
+    const first = render(<App />);
+
+    expect(await screen.findByText('予約の本文です')).toBeTruthy();
+    const footer = screen.getByRole('navigation', {name: 'メイン画面切替'});
+    expect(within(footer).getAllByRole('button')).toHaveLength(4);
+    expect(within(footer).getByRole('button', {name: /予定/}).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    const raw = window.localStorage.getItem('orca-bot-chat:view-state:v1') ?? '';
+    expect(raw).toContain(marker);
+    expect(raw).not.toContain('auto-1');
+    expect(raw).not.toContain('予定の確認');
+    expect(raw).not.toContain('予約の本文です');
+    expect(raw).not.toContain('work-laptop');
+    first.unmount();
+
+    window.localStorage.setItem(
+      'orca-bot-chat:view-state:v1',
+      JSON.stringify({
+        version: 1,
+        activeTab: 'schedule',
+        lastVisibleAt: now - 3 * 60 * 60 * 1000,
+        schedule: {open: marker},
+      }),
+    );
+    vi.restoreAllMocks();
+    mockScheduleFetch(payload);
+    render(<App />);
+
+    expect(await screen.findByRole('heading', {name: '対応待ち'})).toBeTruthy();
+    expect(screen.queryByText('予約の本文です')).toBeNull();
+    expect(
+      within(screen.getByRole('navigation', {name: 'メイン画面切替'}))
+        .getByRole('button', {name: /対応待ち/})
+        .getAttribute('aria-current'),
+    ).toBe('page');
+  });
+
+  it('keeps the schedule tab without opening a hidden reservation and returns to the first screen after two hours in the background', async () => {
+    let now = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    mockScheduleFetch(schedulePayload(now));
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibility = (state: string) => {
+      Object.defineProperty(document, 'visibilityState', {configurable: true, value: state});
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      expect(await screen.findByText('この内容で進めてよいですか？')).toBeTruthy();
+      await user.click(
+        within(screen.getByRole('navigation', {name: 'メイン画面切替'})).getByRole('button', {
+          name: /予定/,
+        }),
+      );
+      expect(await screen.findByText('予定の確認')).toBeTruthy();
+      await user.click(screen.getByRole('button', {name: /予定の確認/}));
+      expect(await screen.findByText('予約の本文です')).toBeTruthy();
+
+      setVisibility('hidden');
+      const stored = JSON.parse(
+        window.localStorage.getItem('orca-bot-chat:view-state:v1') ?? '{}',
+      ) as {lastVisibleAt?: number};
+      expect(stored.lastVisibleAt).toBe(now);
+
+      now += 121 * 60 * 1000;
+      setVisibility('visible');
+      expect(await screen.findByRole('heading', {name: '対応待ち'})).toBeTruthy();
+      expect(screen.queryByText('予約の本文です')).toBeNull();
+      expect(
+        within(screen.getByRole('navigation', {name: 'メイン画面切替'}))
+          .getByRole('button', {name: /対応待ち/})
+          .getAttribute('aria-current'),
+      ).toBe('page');
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it('switches to the Schedule tab with keyboard shortcut 4', async () => {
+    const now = Date.now();
+    mockScheduleFetch(schedulePayload(now));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('この内容で進めてよいですか？');
+    await user.keyboard('4');
+    expect(await screen.findByText('予定の確認')).toBeTruthy();
+    expect(
+      screen.getByRole('navigation', {name: 'メイン画面切替'}).querySelector('[aria-current="page"]')
+        ?.textContent,
+    ).toContain('予定');
+  });
+
+  it('shows a registered avatar on the schedule tab even when Needs You did not load', async () => {
+    const now = Date.now();
+    const payload: SchedulePayload = {
+      ...schedulePayload(now),
+      bots: {
+        Atlas: {
+          id: 'Atlas',
+          orcaBotId: 'bot-atlas',
+          hostId: 'work-laptop',
+          hostName: 'work-laptop',
+          name: 'Atlas',
+          role: 'Bot',
+          monogram: 'At',
+          toneClass: 'bot-tone-slate',
+          avatarUrl: './api/bots/Atlas/avatar?rev=4',
+        },
+      },
+    };
+    window.localStorage.setItem(
+      'orca-bot-chat:view-state:v1',
+      JSON.stringify({version: 1, activeTab: 'schedule', lastVisibleAt: now - 1000}),
+    );
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) {
+        return new Response(JSON.stringify({ok: false, error: 'Needs You unavailable'}), {
+          status: 502,
+          headers: {'content-type': 'application/json'},
+        });
+      }
+      if (url.includes('/api/schedule')) return jsonRes(payload);
+      return jsonRes({ok: true});
+    });
+    render(<App />);
+
+    expect(await screen.findByText('予定の確認')).toBeTruthy();
+    await waitFor(() => {
+      const atlasTab = screen.getByRole('tab', {name: /Atlas/});
+      expect(atlasTab.querySelector('img.bot-avatar-img')?.getAttribute('src')).toBe(
+        './api/bots/Atlas/avatar?rev=4',
+      );
+      const row = screen.getByText('予定の確認').closest('.talk-row');
+      expect(row?.querySelector('img.bot-avatar-img')?.getAttribute('src')).toBe(
+        './api/bots/Atlas/avatar?rev=4',
+      );
+    });
+  });
+});
+
+describe('#111 schedule conversation open and return', () => {
+  it('opens the schedule task conversation directly, and both back and swipe return to the same detail', async () => {
+    const now = Date.now();
+    const schedulePayload = {
+      ok: true,
+      mode: 'live' as const,
+      updatedAt: now,
+      running: [
+        {
+          id: 'worktree:wt-1',
+          title: 'Plan the route',
+          repo: 'coast-guide',
+          bot: 'Atlas',
+          hostId: 'local',
+          hostName: 'local',
+          startedAt: now - 60_000,
+        },
+      ],
+      once: [],
+      recurring: [],
+      finished: [],
+      bots: {},
+      offlineHosts: [],
+    };
+    const detail = {
+      id: 'worktree:wt-1',
+      kind: 'worktree',
+      state: 'running',
+      outcome: null,
+      title: 'Plan the route',
+      repo: 'coast-guide',
+      bot: 'Atlas',
+      hostId: 'local',
+      hostName: 'local',
+      startedAt: now - 60_000,
+      endedAt: null,
+      lastReport: 'Checking the route now',
+      prompt: 'Plan the route prompt',
+      pr: null,
+      conversation: {
+        hostId: 'local',
+        hostName: 'local',
+        sessionId: 'sess-run-open',
+        bot: 'Atlas',
+        orcaBotId: 'bot-atlas',
+      },
+    };
+    const subChat = {
+      sessionId: 'sess-run-open',
+      title: 'Run chat',
+      isHome: false,
+      live: 'idle' as const,
+      unread: false,
+      preview: 'Run chat preview',
+      updatedAtMs: now,
+      updatedLabel: '1分前',
+    };
+    const groups = [sampleChatGroup('Atlas', now, [subChat])];
+    let finishedCalls = 0;
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/schedule/item')) return jsonRes({ok: true, item: detail});
+      if (url.includes('/api/schedule/finished')) {
+        finishedCalls += 1;
+        return jsonRes({ok: true, finished: [], offlineHosts: []});
+      }
+      if (url.includes('/api/schedule')) return jsonRes(schedulePayload);
+      if (url.includes('/api/chats/sess-run-open')) {
+        return jsonRes({
+          ok: true,
+          sessionId: 'sess-run-open',
+          fence: 1,
+          working: false,
+          firstUnreadEntryId: null,
+          entries: [
+            {id: 'run-open-1', kind: 'message', role: 'user', text: '頼んだことです', visuals: []},
+            {id: 'run-open-2', kind: 'message', role: 'assistant', text: '会話の返事です', visuals: []},
+          ],
+        });
+      }
+      if (url.includes('/api/chats')) return jsonRes({ok: true, offlineHosts: [], groups});
+      return jsonRes({ok: true});
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('この内容で進めてよいですか？');
+    const footer = screen.getByRole('navigation', {name: 'メイン画面切替'});
+    await user.click(within(footer).getByRole('button', {name: /予定/}));
+    await user.click(await screen.findByRole('button', {name: /Plan the route/}));
+    const detailRegion = await screen.findByRole('region', {name: '作業の詳細'});
+    expect(await within(detailRegion).findByText('Checking the route now')).toBeTruthy();
+
+    await user.click(within(detailRegion).getByRole('button', {name: '会話を開く'}));
+    expect(await screen.findByText('会話の返事です')).toBeTruthy();
+    expect(screen.queryByRole('heading', {name: 'チャット'})).toBeNull();
+    expect((await screen.findAllByText('Run chat')).length).toBeGreaterThan(0);
+    expect(within(footer).getByRole('button', {name: /チャット/}).getAttribute('aria-current')).toBe(
+      'page',
+    );
+
+    await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+    expect(await screen.findByText('Checking the route now')).toBeTruthy();
+    expect(within(footer).getByRole('button', {name: /予定/}).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    expect(screen.getByRole('region', {name: '作業の詳細'})).toBeTruthy();
+
+    await user.click(screen.getByRole('button', {name: '会話を開く'}));
+    expect(await screen.findByText('会話の返事です')).toBeTruthy();
+    const swipeSurface = screen.getByTestId('chat-room-swipe-surface');
+    fireEvent.pointerDown(swipeSurface, {pointerId: 7, clientX: 10, clientY: 220});
+    fireEvent.pointerMove(swipeSurface, {pointerId: 7, clientX: 180, clientY: 222});
+    fireEvent.pointerUp(swipeSurface, {pointerId: 7, clientX: 180, clientY: 222});
+    expect(await screen.findByText('Checking the route now')).toBeTruthy();
+    expect(within(footer).getByRole('button', {name: /予定/}).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    expect(screen.getByRole('region', {name: '作業の詳細'})).toBeTruthy();
+    expect(finishedCalls).toBe(0);
+  });
+
+  it('opens a task conversation that is not in the recent chat list', async () => {
+    const now = Date.now();
+    const schedulePayload = {
+      ok: true,
+      mode: 'demo',
+      demo: true,
+      updatedAt: now,
+      running: [
+        {
+          id: 'worktree:wt-old',
+          title: 'Plan the route',
+          repo: 'coast-guide',
+          bot: 'Atlas',
+          hostId: 'local',
+          hostName: 'local',
+          startedAt: now - 60_000,
+        },
+      ],
+      once: [],
+      recurring: [],
+      finished: [],
+      bots: {},
+      offlineHosts: [],
+    };
+    const detail = {
+      id: 'worktree:wt-old',
+      kind: 'worktree',
+      state: 'running',
+      outcome: null,
+      title: 'Plan the route',
+      repo: 'coast-guide',
+      bot: 'Atlas',
+      hostId: 'local',
+      hostName: 'local',
+      startedAt: now - 60_000,
+      endedAt: null,
+      lastReport: 'Checking the route now',
+      prompt: 'Plan the route prompt',
+      pr: null,
+      conversation: {
+        hostId: 'local',
+        hostName: 'local',
+        sessionId: 'sess-old-run',
+        bot: 'Atlas',
+        orcaBotId: 'bot-atlas',
+      },
+    };
+    const threadRequests: string[] = [];
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/schedule/item')) return jsonRes({ok: true, item: detail});
+      if (url.includes('/api/schedule')) return jsonRes(schedulePayload);
+      if (url.includes('/api/chats/sess-old-run')) {
+        threadRequests.push(url);
+        return jsonRes({
+          ok: true,
+          sessionId: 'sess-old-run',
+          fence: 1,
+          working: false,
+          firstUnreadEntryId: null,
+          entries: [
+            {
+              id: 'old-run-1',
+              kind: 'message',
+              role: 'assistant',
+              text: '古い会話の返事です',
+              visuals: [],
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/chats')) {
+        return jsonRes({
+          ok: true,
+          offlineHosts: [],
+          groups: [sampleChatGroup('Nova', now, [])],
+        });
+      }
+      return jsonRes({ok: true});
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('この内容で進めてよいですか？');
+    const footer = screen.getByRole('navigation', {name: 'メイン画面切替'});
+    await user.click(within(footer).getByRole('button', {name: /予定/}));
+    await user.click(await screen.findByRole('button', {name: /Plan the route/}));
+    const detailRegion = await screen.findByRole('region', {name: '作業の詳細'});
+    await within(detailRegion).findByText('Checking the route now');
+
+    await user.click(within(detailRegion).getByRole('button', {name: '会話を開く'}));
+    expect(await screen.findByText('古い会話の返事です')).toBeTruthy();
+    expect(threadRequests).toHaveLength(1);
+    expect(within(footer).getByRole('button', {name: /チャット/}).getAttribute('aria-current')).toBe(
+      'page',
+    );
+  });
+
+  it('returns to the list when browser back closes a restored schedule detail', async () => {
+    const now = Date.now();
+    const marker = scheduleMarker('local', 'worktree:wt-restored');
+    window.localStorage.setItem(
+      'orca-bot-chat:view-state:v1',
+      JSON.stringify({
+        version: 1,
+        activeTab: 'schedule',
+        lastVisibleAt: now - 1000,
+        schedule: {open: marker},
+      }),
+    );
+    const schedulePayload = {
+      ok: true,
+      mode: 'demo',
+      demo: true,
+      updatedAt: now,
+      running: [
+        {
+          id: 'worktree:wt-restored',
+          title: 'Plan the route',
+          repo: 'coast-guide',
+          bot: 'Atlas',
+          hostId: 'local',
+          hostName: 'local',
+          startedAt: now - 60_000,
+        },
+      ],
+      once: [],
+      recurring: [],
+      finished: [],
+      bots: {},
+      offlineHosts: [],
+    };
+    const detail = {
+      id: 'worktree:wt-restored',
+      kind: 'worktree',
+      state: 'running',
+      outcome: null,
+      title: 'Plan the route',
+      repo: 'coast-guide',
+      bot: 'Atlas',
+      hostId: 'local',
+      hostName: 'local',
+      startedAt: now - 60_000,
+      endedAt: null,
+      lastReport: 'Checking the restored task',
+      prompt: 'Restore prompt',
+      pr: null,
+      conversation: null,
+    };
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/schedule/item')) return jsonRes({ok: true, item: detail});
+      if (url.includes('/api/schedule')) return jsonRes(schedulePayload);
+      return jsonRes({ok: true});
+    });
+    render(<App />);
+    const detailRegion = await screen.findByRole('region', {name: '作業の詳細'});
+    expect(await within(detailRegion).findByText('Checking the restored task')).toBeTruthy();
+    expect(overlayLayerCount(window.history.state)).toBeGreaterThan(0);
+
+    act(() => {
+      window.history.back();
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('region', {name: '作業の詳細'})).toBeNull(),
+    );
+    expect(await screen.findByRole('button', {name: /Plan the route/})).toBeTruthy();
+  });
+});
+
+describe('#112 chat opens without a blank frame', () => {
+  const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  type PreviewSubChat = SampleSubChat;
+  function groupFor(
+    sessionId: string,
+    preview: string,
+    options: {
+      botId?: 'Atlas' | 'Nova' | 'Scout';
+      unread?: boolean;
+      subChats?: PreviewSubChat[];
+    } = {},
+  ) {
+    const botId = options.botId ?? 'Atlas';
+    const bot = SAMPLE_BOTS[botId];
+    const subChats = options.subChats ?? [];
+    return {
+      groupKey: `local::${botId.toLowerCase()}::${sessionId}`,
+      botId,
+      orcaBotId: bot.orcaBotId,
+      hostId: 'local',
+      hostName: 'local',
+      bot,
+      homeChat: {
+        sessionId,
+        title: 'Home',
+        isHome: true,
+        live: 'idle' as const,
+        unread: Boolean(options.unread),
+        preview,
+        updatedAtMs: 1000,
+        updatedLabel: '1分前',
+      },
+      subChats,
+      unreadCount: (options.unread ? 1 : 0) + subChats.filter((c) => c.unread).length,
+      latestAtMs: 1000,
+    };
+  }
+  const msg = (id: string, role: 'user' | 'assistant', text: string) => ({
+    id,
+    kind: 'message',
+    role,
+    text,
+    visuals: [],
+  });
+  function chatGroupsPayload(groups: ReturnType<typeof groupFor>[]) {
+    return jsonRes({ok: true, offlineHosts: [], groups});
+  }
+  async function goToChats() {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('この内容で進めてよいですか？');
+    await user.click(screen.getByRole('button', {name: /^チャット$/}));
+    await screen.findByRole('heading', {name: 'チャット'});
+    return user;
+  }
+
+  it('shows an opened conversation immediately on reopen and keeps its text out of browser storage', async () => {
+    const threadEntries = [
+      msg('open-1', 'user', '最初の質問です'),
+      msg('open-2', 'assistant', '端末に残さない本文 #112'),
+    ];
+    let threadGets = 0;
+    let holdNext = false;
+    let release: (() => void) | null = null;
+    const indexedDbOpen =
+      typeof indexedDB !== 'undefined' && typeof indexedDB.open === 'function'
+        ? vi.spyOn(indexedDB, 'open')
+        : null;
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/chats/sess-open')) {
+        threadGets += 1;
+        if (holdNext) {
+          holdNext = false;
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        return jsonRes({
+          ok: true,
+          sessionId: 'sess-open',
+          fence: 1,
+          working: false,
+          firstUnreadEntryId: null,
+          entries: threadEntries,
+        });
+      }
+      if (url.includes('/api/chats')) {
+        return chatGroupsPayload([groupFor('sess-open', '一覧の最後の文')]);
+      }
+      return jsonRes({ok: true});
+    });
+    const user = await goToChats();
+    await user.click(await screen.findByText('一覧の最後の文'));
+    await screen.findByText('端末に残さない本文 #112');
+    const stored = JSON.stringify(window.localStorage);
+    expect(stored).not.toContain('端末に残さない本文 #112');
+    expect(stored).not.toContain('最初の質問です');
+    if (indexedDbOpen) expect(indexedDbOpen).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+    await screen.findByText('一覧の最後の文');
+    holdNext = true;
+    const getsBefore = threadGets;
+    await user.click(screen.getByText('一覧の最後の文'));
+    expect(threadGets).toBe(getsBefore + 1);
+    expect(screen.getByText('端末に残さない本文 #112')).toBeTruthy();
+    expect(document.querySelector('.skeleton-list')).toBeNull();
+    await pause(40);
+    expect(screen.getByText('端末に残さない本文 #112')).toBeTruthy();
+    await act(async () => {
+      release?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('端末に残さない本文 #112')).toBeTruthy());
+  });
+
+  it('shows the list preview on a first open before the thread response arrives', async () => {
+    let release: (() => void) | null = null;
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/chats/sess-first')) {
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(
+              jsonRes({
+                ok: true,
+                sessionId: 'sess-first',
+                fence: 1,
+                working: false,
+                firstUnreadEntryId: null,
+                entries: [
+                  msg('first-1', 'user', '最初の質問'),
+                  msg('first-2', 'assistant', '本物の最後の返事'),
+                ],
+              }),
+            );
+        });
+      }
+      if (url.includes('/api/chats')) {
+        return chatGroupsPayload([groupFor('sess-first', '一覧に見えていた最後の文')]);
+      }
+      return jsonRes({ok: true});
+    });
+    const user = await goToChats();
+    await user.click(await screen.findByText('一覧に見えていた最後の文'));
+    const room = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('.chat-room-pane');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(within(room).getByText('一覧に見えていた最後の文')).toBeTruthy();
+    expect(room.querySelector('.skeleton-list')).toBeNull();
+    await act(async () => {
+      release?.();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('本物の最後の返事')).toBeTruthy();
+    expect(within(room).queryByText('一覧に見えていた最後の文')).toBeNull();
+  });
+
+  it('shows the skeleton only after 300 ms with no text and keeps the empty-thread hint', async () => {
+    let release: (() => void) | null = null;
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/api/chats/sess-empty')) {
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(
+              jsonRes({
+                ok: true,
+                sessionId: 'sess-empty',
+                fence: 1,
+                working: false,
+                firstUnreadEntryId: null,
+                entries: [],
+              }),
+            );
+        });
+      }
+      if (url.includes('/api/chats')) {
+        return chatGroupsPayload([groupFor('sess-empty', '')]);
+      }
+      return jsonRes({ok: true});
+    });
+    const user = await goToChats();
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '.list-column[aria-label="チャット"] [data-session-id="sess-empty"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await user.click(row);
+    await screen.findByRole('log', {name: '会話の履歴'});
+    expect(document.querySelector('.skeleton-list')).toBeNull();
+    await pause(360);
+    expect(document.querySelector('.skeleton-list')).toBeTruthy();
+    await act(async () => {
+      release?.();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/まだメッセージがありません/)).toBeTruthy();
+    expect(document.querySelector('.skeleton-list')).toBeNull();
+  });
+
+  it('prefetches unread and top conversations with at most two requests and never marks them seen', async () => {
+    const groups = [
+      groupFor('sess-prefetch-a', '未読A', {
+        unread: true,
+        subChats: [
+          {
+            sessionId: 'sess-prefetch-b',
+            title: 'サブB',
+            isHome: false,
+            live: 'idle',
+            unread: false,
+            preview: 'サブBのプレビュー',
+            updatedAtMs: 900,
+            updatedLabel: '1分前',
+          },
+        ],
+      }),
+      groupFor('sess-prefetch-n', 'ノヴァ', {botId: 'Nova'}),
+      groupFor('sess-prefetch-s', 'スカウト', {botId: 'Scout'}),
+    ];
+    const threadUrls: string[] = [];
+    const seenUrls: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/seen') && init?.method === 'POST') {
+        seenUrls.push(url);
+        return jsonRes({ok: true});
+      }
+      const threadMatch = url.match(/\/api\/chats\/(sess-prefetch-[a-z])/);
+      if (threadMatch) {
+        threadUrls.push(url);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await pause(40);
+        inFlight -= 1;
+        return jsonRes({
+          ok: true,
+          sessionId: threadMatch[1],
+          fence: 1,
+          working: false,
+          firstUnreadEntryId: null,
+          entries: [],
+        });
+      }
+      if (url.includes('/api/chats')) return chatGroupsPayload(groups);
+      return jsonRes({ok: true});
+    });
+    await goToChats();
+    await waitFor(() => expect(threadUrls.length).toBeGreaterThanOrEqual(3));
+    await waitFor(() => expect(inFlight).toBe(0));
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(threadUrls.every((url) => url.includes('prefetch=1'))).toBe(true);
+    expect(threadUrls.some((url) => url.includes('sess-prefetch-a'))).toBe(true);
+    expect(threadUrls.some((url) => url.includes('sess-prefetch-b'))).toBe(true);
+    expect(threadUrls.some((url) => url.includes('sess-prefetch-n'))).toBe(true);
+    expect(threadUrls.some((url) => url.includes('sess-prefetch-s'))).toBe(false);
+    expect(seenUrls).toEqual([]);
+    const cache = JSON.parse(
+      window.localStorage.getItem('orca-bot-chat:chats-cache:v1') ?? '{}',
+    ) as {localGroups?: Array<{homeChat?: {unread?: boolean}}>};
+    expect(cache.localGroups?.[0]?.homeChat?.unread).toBe(true);
+  });
+
+  it('pauses prefetch while hidden and starts it when visible again', async () => {
+    const original = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let state: DocumentVisibilityState = 'hidden';
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+    try {
+      const threadUrls: string[] = [];
+      vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+        if (url.includes('/api/chats/sess-hidden')) {
+          threadUrls.push(url);
+          return jsonRes({
+            ok: true,
+            sessionId: 'sess-hidden',
+            fence: 1,
+            working: false,
+            firstUnreadEntryId: null,
+            entries: [],
+          });
+        }
+        if (url.includes('/api/chats')) {
+          return chatGroupsPayload([groupFor('sess-hidden', '隠れた会話')]);
+        }
+        return jsonRes({ok: true});
+      });
+      await goToChats();
+      await screen.findByText('隠れた会話');
+      await pause(160);
+      expect(threadUrls).toHaveLength(0);
+      state = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(threadUrls.length).toBeGreaterThan(0));
+      expect(threadUrls[0]).toContain('prefetch=1');
+    } finally {
+      if (original) Object.defineProperty(document, 'visibilityState', original);
+      else delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+  });
+
+  it('starts a prefetch on pointerdown without marking the conversation seen', async () => {
+    const groups = [
+      groupFor('sess-prefetch-a', '未読A', {
+        unread: true,
+        subChats: [
+          {
+            sessionId: 'sess-prefetch-b',
+            title: 'サブB',
+            isHome: false,
+            live: 'idle',
+            unread: false,
+            preview: 'サブBのプレビュー',
+            updatedAtMs: 900,
+            updatedLabel: '1分前',
+          },
+        ],
+      }),
+      groupFor('sess-prefetch-n', 'ノヴァ', {botId: 'Nova'}),
+      groupFor('sess-prefetch-s', 'スカウト', {botId: 'Scout'}),
+    ];
+    const threadUrls: string[] = [];
+    const seenUrls: string[] = [];
+    vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/seen') && init?.method === 'POST') {
+        seenUrls.push(url);
+        return jsonRes({ok: true});
+      }
+      const threadMatch = url.match(/\/api\/chats\/(sess-prefetch-[a-z])/);
+      if (threadMatch) {
+        threadUrls.push(url);
+        return jsonRes({
+          ok: true,
+          sessionId: threadMatch[1],
+          fence: 1,
+          working: false,
+          firstUnreadEntryId: null,
+          entries: [],
+        });
+      }
+      if (url.includes('/api/chats')) return chatGroupsPayload(groups);
+      return jsonRes({ok: true});
+    });
+    await goToChats();
+    await screen.findByText('スカウト');
+    await waitFor(() => expect(threadUrls).toHaveLength(3));
+    threadUrls.length = 0;
+    const scoutRow = document.querySelector<HTMLElement>(
+      '.list-column[aria-label="チャット"] [data-session-id="sess-prefetch-s"]',
+    )!;
+    fireEvent.pointerDown(scoutRow, {pointerId: 7, clientX: 20, clientY: 20});
+    await waitFor(() => {
+      expect(threadUrls.some((url) => url.includes('sess-prefetch-s'))).toBe(true);
+    });
+    expect(threadUrls.find((url) => url.includes('sess-prefetch-s'))).toContain('prefetch=1');
+    expect(seenUrls).toEqual([]);
+  });
+
+  it('prepends older entries on the second call without moving the read position', async () => {
+    const geo = installChatGeometry();
+    try {
+      const tailEntries = Array.from({length: 6}, (_, idx) => {
+        const n = idx + 1;
+        return msg(`tail-${n}`, idx % 2 === 0 ? 'user' : 'assistant', `現在の返事 ${n} 本文`);
+      });
+      const olderEntries = Array.from({length: 4}, (_, idx) => {
+        const n = idx + 1;
+        return msg(`older-${n}`, idx % 2 === 0 ? 'user' : 'assistant', `過去の返事 ${n} 本文`);
+      });
+      let olderRequested = false;
+      let releaseOlder: (() => void) | null = null;
+      vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+        if (url.includes('/api/chats/sess-older')) {
+          if (url.includes('older=')) {
+            olderRequested = true;
+            return new Promise<Response>((resolve) => {
+              releaseOlder = () =>
+                resolve(
+                  jsonRes({
+                    ok: true,
+                    sessionId: 'sess-older',
+                    entries: olderEntries,
+                    submissions: [],
+                    hasOlder: false,
+                    olderCursor: null,
+                  }),
+                );
+            });
+          }
+          return Promise.resolve(
+            jsonRes({
+              ok: true,
+              sessionId: 'sess-older',
+              fence: 1,
+              working: false,
+              firstUnreadEntryId: null,
+              entries: tailEntries,
+              submissions: [],
+              hasOlder: true,
+              olderCursor: 'older-page-1',
+            }),
+          );
+        }
+        if (url.includes('/api/chats')) {
+          return chatGroupsPayload([groupFor('sess-older', '古い会話')]);
+        }
+        return jsonRes({ok: true});
+      });
+      const user = await goToChats();
+      await user.click(await screen.findByText('古い会話'));
+      await screen.findByText(/現在の返事 6 本文/);
+      await waitFor(() => expect(olderRequested).toBe(true));
+      const stream = document.querySelector<HTMLElement>('.chat-stream')!;
+      stream.scrollTop = 200;
+      fireEvent.scroll(stream);
+      const visibleRow = () =>
+        Array.from(stream.querySelectorAll<HTMLElement>('.chat-msg-row'))
+          .map((el) => ({text: (el.textContent ?? '').trim(), top: el.getBoundingClientRect().top}))
+          .find((row) => row.top >= -1 && row.top < 500);
+      const before = visibleRow()!;
+      expect(before.text).toContain('現在の返事 3 本文');
+      await act(async () => {
+        releaseOlder?.();
+        await Promise.resolve();
+      });
+      expect(await screen.findByText(/過去の返事 4 本文/)).toBeTruthy();
+      await waitFor(() => expect(stream.scrollTop).toBe(600));
+      const after = visibleRow()!;
+      expect(after.text).toBe(before.text);
+      expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(8);
+      const firstRow = stream.querySelector<HTMLElement>('.chat-msg-row');
+      expect(firstRow?.textContent).toContain('過去の返事 1 本文');
+    } finally {
+      geo.restore();
+    }
+  });
+
+  it('restores a saved position that is in the older part after the second call', async () => {
+    const geo = installChatGeometry();
+    try {
+      const tailEntries = Array.from({length: 6}, (_, idx) =>
+        msg(`tail-${idx + 1}`, idx % 2 === 0 ? 'user' : 'assistant', `現在の返事 ${idx + 1} 本文`),
+      );
+      const olderEntries = Array.from({length: 4}, (_, idx) =>
+        msg(`older-${idx + 1}`, idx % 2 === 0 ? 'user' : 'assistant', `過去の返事 ${idx + 1} 本文`),
+      );
+      vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+        if (url.includes('/api/chats/sess-long-restore')) {
+          if (url.includes('older=')) {
+            return jsonRes({
+              ok: true,
+              sessionId: 'sess-long-restore',
+              entries: olderEntries,
+              submissions: [],
+              hasOlder: false,
+              olderCursor: null,
+            });
+          }
+          return jsonRes({
+            ok: true,
+            sessionId: 'sess-long-restore',
+            fence: 1,
+            working: false,
+            firstUnreadEntryId: null,
+            entries: tailEntries,
+            submissions: [],
+            hasOlder: true,
+            olderCursor: 'older-page-1',
+          });
+        }
+        if (url.includes('/api/chats')) {
+          return chatGroupsPayload([groupFor('sess-long-restore', '長い会話')]);
+        }
+        return jsonRes({ok: true});
+      });
+      const openMarker = conversationMarker('local', 'sess-long-restore');
+      const anchorMarker = entryMarker('local', 'sess-long-restore', 'older-2');
+      window.localStorage.setItem(
+        'orca-bot-chat:view-state:v1',
+        JSON.stringify({
+          version: 1,
+          activeTab: 'chats',
+          chats: {open: openMarker, positions: {[openMarker]: {entry: anchorMarker, px: 80}}},
+        }),
+      );
+      render(<App />);
+      expect(await screen.findByText(/過去の返事 4 本文/)).toBeTruthy();
+      const stream = document.querySelector<HTMLElement>('.chat-stream')!;
+      await waitFor(() => expect(stream.scrollTop).toBe(30));
+      const visible = Array.from(stream.querySelectorAll<HTMLElement>('.chat-msg-row'))
+        .map((el) => ({text: (el.textContent ?? '').trim(), top: el.getBoundingClientRect().top}))
+        .find((row) => row.top >= -1 && row.top < 500);
+      expect(visible?.text).toContain('過去の返事 2 本文');
+      expect(Math.abs((visible?.top ?? 0) - 80)).toBeLessThanOrEqual(2);
+    } finally {
+      geo.restore();
+    }
+  });
+});
+
+describe('#113 chat send state and pending rows', () => {
+  const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  type MockThreadState = {
+    sessionId: string;
+    entries: Array<Record<string, unknown>>;
+    submissions?: Array<Record<string, unknown>>;
+    working?: boolean;
+    queuedMessageSendSupported?: boolean;
+    preview?: string;
+    botId?: 'Atlas' | 'Nova' | 'Scout';
+  };
+  const msg = (id: string, role: 'user' | 'assistant', text: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind: 'message',
+    role,
+    text,
+    visuals: [],
+    ...extra,
+  });
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return {promise, resolve};
+  }
+  function installSendMock(
+    threads: MockThreadState[],
+    options: {
+      onSend: (sessionId: string, body: Record<string, unknown>) => Response | Promise<Response>;
+      onQueuedSend?: (sessionId: string, body: Record<string, unknown>) => Response | Promise<Response>;
+      onAttachmentFetch?: (url: string, init?: RequestInit) => Response | Promise<Response>;
+    },
+  ) {
+    const byId = new Map(threads.map((thread) => [thread.sessionId, thread]));
+    const threadGets: Record<string, number> = {};
+    const sendCalls: Array<{sessionId: string; body: Record<string, unknown>}> = [];
+    const queuedSendCalls: Array<{sessionId: string; body: Record<string, unknown>}> = [];
+    const events: string[] = [];
+    const bots: Array<'Atlas' | 'Nova' | 'Scout'> = ['Atlas', 'Nova', 'Scout'];
+    const groups = threads.map((thread, index) => {
+      const botId = thread.botId ?? bots[index % bots.length]!;
+      const bot = SAMPLE_BOTS[botId];
+      return {
+        groupKey: `local::${botId.toLowerCase()}::${thread.sessionId}`,
+        botId,
+        orcaBotId: bot.orcaBotId,
+        hostId: 'local',
+        hostName: 'local',
+        bot,
+        homeChat: {
+          sessionId: thread.sessionId,
+          title: 'Home',
+          isHome: true,
+          live: 'idle' as const,
+          unread: false,
+          preview: thread.preview ?? `会話-${thread.sessionId}`,
+          updatedAtMs: 1000,
+          updatedLabel: 'たった今',
+        },
+        subChats: [],
+        unreadCount: 0,
+        latestAtMs: 1000,
+      };
+    });
+    vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const pathOnly = url.split('?')[0]!;
+      if (url.includes('/api/inbox')) return jsonRes(SAMPLE_LIVE_PAYLOAD);
+      if (url.includes('/seen') && init?.method === 'POST') return jsonRes({ok: true});
+      const sendMatch = pathOnly.match(/\/api\/chats\/([^/]+)\/send$/);
+      if (sendMatch && init?.method === 'POST') {
+        const sessionId = decodeURIComponent(sendMatch[1]!);
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        events.push(`send:${sessionId}`);
+        sendCalls.push({sessionId, body});
+        return options.onSend(sessionId, body);
+      }
+      const attachmentMatch = pathOnly.match(/\/api\/chats\/([^/]+)\/attachment$/);
+      if (attachmentMatch && (!init?.method || init.method === 'GET')) {
+        return (
+          options.onAttachmentFetch?.(url, init) ??
+          jsonRes({ok: false, error: 'missing attachment'})
+        );
+      }
+      const queuedMatch = pathOnly.match(/\/api\/chats\/([^/]+)\/queued-message-send$/);
+      if (queuedMatch && init?.method === 'POST') {
+        const sessionId = decodeURIComponent(queuedMatch[1]!);
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        queuedSendCalls.push({sessionId, body});
+        return options.onQueuedSend?.(sessionId, body) ?? jsonRes({ok: true});
+      }
+      const threadMatch = pathOnly.match(/\/api\/chats\/([^/]+)$/);
+      if (threadMatch && (!init?.method || init.method === 'GET')) {
+        const sessionId = decodeURIComponent(threadMatch[1]!);
+        const thread = byId.get(sessionId);
+        if (!thread) return new Response(JSON.stringify({ok: false, error: 'missing'}), {status: 404});
+        threadGets[sessionId] = (threadGets[sessionId] ?? 0) + 1;
+        events.push(`get:${sessionId}`);
+        return jsonRes({
+          ok: true,
+          sessionId,
+          fence: 1,
+          working: Boolean(thread.working),
+          queuedMessageSendSupported: Boolean(thread.queuedMessageSendSupported),
+          firstUnreadEntryId: null,
+          entries: thread.entries,
+          submissions: thread.submissions ?? [],
+          hasOlder: false,
+          olderCursor: null,
+        });
+      }
+      if (pathOnly.endsWith('/api/chats')) {
+        return jsonRes({ok: true, offlineHosts: [], groups});
+      }
+      return jsonRes({ok: true});
+    });
+    return {threadGets, sendCalls, queuedSendCalls, events, byId};
+  }
+  const composer = () => screen.getByLabelText('ボットへメッセージを送る');
+  const sendButton = () =>
+    screen.getByRole('button', {name: 'メッセージを送信'}) as HTMLButtonElement;
+  async function openConversation(user: ReturnType<typeof userEvent.setup>, preview: string) {
+    render(<App />);
+    await screen.findByText('この内容で進めてよいですか？');
+    await user.click(screen.getByRole('button', {name: /^チャット$/}));
+    await user.click(await screen.findByText(preview));
+    await screen.findByRole('log', {name: '会話の履歴'});
+  }
+  const countText = (text: string) =>
+    Array.from(document.querySelectorAll<HTMLElement>('.chat-stream .chat-user-text')).filter(
+      (el) => (el.textContent ?? '').trim() === text,
+    ).length;
+
+  it('keeps the sent row when a refresh returns entries without that message', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-1',
+      preview: '消えない会話',
+      entries: [msg('srv-a0', 'assistant', '既存の返事')],
+    };
+    const gate = deferred<Response>();
+    const mock = installSendMock([thread], {onSend: () => gate.promise});
+    const user = userEvent.setup();
+    await openConversation(user, '消えない会話');
+    await user.type(composer(), '消えないで');
+    await user.click(sendButton());
+    expect(countText('消えないで')).toBe(1);
+    expect(screen.getByText('送信中...')).toBeTruthy();
+    const before = mock.threadGets['sess-send-1'] ?? 0;
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    await waitFor(() => expect(mock.threadGets['sess-send-1']).toBeGreaterThan(before));
+    expect(countText('消えないで')).toBe(1);
+    expect(screen.getByText('消えないで')).toBeTruthy();
+    await act(async () => {
+      gate.resolve(jsonRes({ok: true, operationId: 'op-1'}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+    expect(countText('消えないで')).toBe(1);
+  });
+
+  it('uses one row from sending to queued to delivered and keeps the same node', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-2',
+      preview: '一行の会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+    };
+    const gate = deferred<Response>();
+    let sentId = '';
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        sentId = String(body.clientOperationId ?? '');
+        return gate.promise;
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '一行の会話');
+    await user.type(composer(), '一行の文');
+    await user.click(sendButton());
+    const node = screen.getByText('一行の文');
+    expect(screen.getByText('送信中...')).toBeTruthy();
+    expect(countText('一行の文')).toBe(1);
+    await act(async () => {
+      gate.resolve(jsonRes({ok: true, operationId: 'op-2'}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+    expect(countText('一行の文')).toBe(1);
+    thread.entries = [
+      ...thread.entries,
+      msg(`orca:${sentId}`, 'user', '一行の文'),
+    ];
+    thread.submissions = [
+      {
+        clientMessageId: sentId,
+        dispatchState: 'accepted',
+        providerItemId: 'claude:sess-send-2:u1',
+      },
+    ];
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    await waitFor(() => expect(screen.getByText('届いた')).toBeTruthy());
+    expect(screen.queryByText('送信待ち')).toBeNull();
+    expect(countText('一行の文')).toBe(1);
+    expect(screen.getByText('一行の文')).toBe(node);
+  });
+
+  it('keeps a failed row with もう一度送る, does not refill the composer, and checks arrival before resending', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-3',
+      preview: '失敗の会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+    };
+    const firstBody: Array<Record<string, unknown>> = [];
+    const secondGate = deferred<Response>();
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        firstBody.push(body);
+        if (firstBody.length === 1) {
+          return new Response('injected failure', {
+            status: 503,
+            headers: {'content-type': 'text/plain'},
+          });
+        }
+        return secondGate.promise;
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '失敗の会話');
+    await user.type(composer(), '進めて');
+    await user.click(sendButton());
+    expect(await screen.findByText('送れませんでした: 通信エラー')).toBeTruthy();
+    expect(screen.getByText('進めて')).toBeTruthy();
+    expect(composer().textContent).toBe('');
+    const retry = screen.getByRole('button', {name: 'もう一度送る'});
+    mock.events.length = 0;
+    await user.click(retry);
+    await waitFor(() => expect(mock.sendCalls).toHaveLength(2));
+    expect(firstBody[1]?.clientOperationId).toBe(firstBody[0]?.clientOperationId);
+    expect(String(firstBody[0]?.clientOperationId)).toMatch(/^\d{13}-[0-9a-f]{32}$/);
+    const getIndex = mock.events.indexOf('get:sess-send-3');
+    const sendIndex = mock.events.indexOf('send:sess-send-3');
+    expect(getIndex).toBeGreaterThanOrEqual(0);
+    expect(sendIndex).toBeGreaterThan(getIndex);
+    expect(countText('進めて')).toBe(1);
+    await act(async () => {
+      secondGate.resolve(jsonRes({ok: true, operationId: 'op-3'}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+  });
+
+  it('shows delivered when the send reply is lost but the thread has the message', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-4',
+      preview: '途切れの会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+    };
+    let sentId = '';
+    let failedOnce = false;
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        sentId = String(body.clientOperationId ?? '');
+        if (!failedOnce) {
+          failedOnce = true;
+          thread.entries = [...thread.entries, msg(`orca:${sentId}`, 'user', '届いた文')];
+          thread.submissions = [
+            {
+              clientMessageId: sentId,
+              dispatchState: 'accepted',
+              providerItemId: 'claude:sess-send-4:u1',
+            },
+          ];
+          return new Response('injected failure', {
+            status: 503,
+            headers: {'content-type': 'text/plain'},
+          });
+        }
+        return jsonRes({ok: true});
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '途切れの会話');
+    const getsBefore = mock.threadGets['sess-send-4'] ?? 0;
+    await user.type(composer(), '届いた文');
+    await user.click(sendButton());
+    await waitFor(() => expect(screen.getByText('届いた')).toBeTruthy());
+    expect(mock.threadGets['sess-send-4']).toBeGreaterThan(getsBefore);
+    expect(screen.queryByText(/送れませんでした/)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'もう一度送る'})).toBeNull();
+    expect(countText('届いた文')).toBe(1);
+  });
+
+  it('shows 届きませんでした with reason instead of 送信待ち and lets the row be deleted', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-5',
+      preview: '戻されの会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+      submissions: [],
+    };
+    let sentId = '';
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        sentId = String(body.clientOperationId ?? '');
+        return jsonRes({ok: true, operationId: 'op-5'});
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '戻されの会話');
+    await user.type(composer(), '戻される文');
+    await user.click(sendButton());
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+    thread.entries = [
+      ...thread.entries,
+      msg('queued-qm-returned', 'user', '戻される文', {
+        queued: true,
+        queuedMessageId: 'qm-returned',
+        queuedState: 'returned',
+        returnedReason: 'ボットが応答をやめました',
+      }),
+    ];
+    thread.submissions = [
+      {
+        clientMessageId: sentId,
+        dispatchState: 'accepted',
+        queuedMessageId: 'qm-returned',
+        providerItemId: null,
+      },
+    ];
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    expect(await screen.findByText('届きませんでした')).toBeTruthy();
+    expect(screen.getByText('ボットが応答をやめました')).toBeTruthy();
+    expect(screen.queryByText('送信待ち')).toBeNull();
+    expect(screen.getByRole('button', {name: '送り直す'})).toBeTruthy();
+    await user.click(screen.getByRole('button', {name: '消す'}));
+    await waitFor(() => expect(countText('戻される文')).toBe(0));
+    const before = mock.threadGets['sess-send-5'] ?? 0;
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    await waitFor(() => expect(mock.threadGets['sess-send-5']).toBeGreaterThan(before));
+    expect(countText('戻される文')).toBe(0);
+  });
+
+  it('resends a server-returned queued message with its image and file attachments', async () => {
+    const returnedId = 'qm-returned-att';
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-att',
+      preview: '添付戻りの会話',
+      entries: [
+        msg('srv-a0', 'assistant', '最初の返事'),
+        msg(`queued-${returnedId}`, 'user', '写真つき戻り', {
+          queued: true,
+          queuedMessageId: returnedId,
+          queuedState: 'returned',
+          returnedReason: 'ボットが応答をやめました',
+          images: [
+            {
+              url: './api/chats/sess-send-att/attachment?token=img1',
+              alt: 'photo.png',
+            },
+          ],
+          files: [
+            {
+              name: 'notes.txt',
+              url: './api/chats/sess-send-att/attachment?token=file1',
+            },
+          ],
+        }),
+      ],
+      submissions: [],
+    };
+    const mock = installSendMock([thread], {
+      onSend: () => jsonRes({ok: true, operationId: 'op-att'}),
+      onAttachmentFetch: (url) => {
+        if (url.includes('token=img1')) {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: {'content-type': 'image/png'},
+          });
+        }
+        if (url.includes('token=file1')) {
+          return new Response(new TextEncoder().encode('note body'), {
+            status: 200,
+            headers: {'content-type': 'text/plain'},
+          });
+        }
+        return new Response('missing', {status: 404});
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '添付戻りの会話');
+    expect(await screen.findByText('届きませんでした')).toBeTruthy();
+    await user.click(screen.getByRole('button', {name: '送り直す'}));
+    await waitFor(() => expect(mock.sendCalls).toHaveLength(1));
+    expect(mock.sendCalls[0]?.body.attachments).toEqual([
+      {name: 'photo.png', mimeType: 'image/png', contentBase64: 'AQID'},
+      {name: 'notes.txt', mimeType: 'text/plain', contentBase64: 'bm90ZSBib2R5'},
+    ]);
+    expect(countText('写真つき戻り')).toBe(1);
+  });
+
+  it('keeps the composer usable while sending and sends two messages in order', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-6',
+      preview: '順番の会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+    };
+    const gates = [deferred<Response>(), deferred<Response>()];
+    const sentTexts: string[] = [];
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        sentTexts.push(String(body.text ?? ''));
+        return gates[sentTexts.length - 1]!.promise;
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '順番の会話');
+    await user.type(composer(), '1通目');
+    await user.click(sendButton());
+    await waitFor(() => expect(mock.sendCalls).toHaveLength(1));
+    expect(composer().getAttribute('contenteditable')).toBe('true');
+    await user.type(composer(), '2通目');
+    await user.click(sendButton());
+    expect(countText('1通目')).toBe(1);
+    expect(countText('2通目')).toBe(1);
+    const texts = Array.from(
+      document.querySelectorAll<HTMLElement>('.chat-stream .chat-user-text'),
+    ).map((el) => (el.textContent ?? '').trim());
+    expect(texts).toEqual(['最初の返事', '1通目', '2通目'].filter((x) => x !== '最初の返事'));
+    expect(mock.sendCalls).toHaveLength(1);
+    await act(async () => {
+      gates[0]!.resolve(jsonRes({ok: true, operationId: 'op-6a'}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mock.sendCalls).toHaveLength(2));
+    expect(sentTexts).toEqual(['1通目', '2通目']);
+    await act(async () => {
+      gates[1]!.resolve(jsonRes({ok: true, operationId: 'op-6b'}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getAllByText('送信待ち')).toHaveLength(2));
+  });
+
+  it('keeps a failed message in its own conversation when another chat is open', async () => {
+    const threadA: MockThreadState = {
+      sessionId: 'sess-own-a',
+      preview: '会話A',
+      entries: [msg('a0', 'assistant', 'Aの初期返事')],
+    };
+    const threadB: MockThreadState = {
+      sessionId: 'sess-own-b',
+      preview: '会話B',
+      entries: [msg('b0', 'assistant', 'Bの初期返事')],
+    };
+    const gate = deferred<Response>();
+    installSendMock([threadA, threadB], {
+      onSend: () => gate.promise,
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '会話A');
+    await user.type(composer(), 'Aの文');
+    await user.click(sendButton());
+    await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+    await user.click(await screen.findByText('会話B'));
+    await screen.findByText('Bの初期返事');
+    await act(async () => {
+      gate.resolve(
+        new Response('injected failure', {status: 503, headers: {'content-type': 'text/plain'}}),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(composer().textContent).toBe(''));
+    expect(document.querySelector('.chat-stream')?.textContent).not.toContain('Aの文');
+    expect(screen.queryByText(/送れませんでした/)).toBeNull();
+    await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+    await user.click(await screen.findByText('会話A'));
+    expect(await screen.findByText('送れませんでした: 通信エラー')).toBeTruthy();
+    expect(screen.getByRole('button', {name: 'もう一度送る'})).toBeTruthy();
+    expect(countText('Aの文')).toBe(1);
+  });
+
+  it('does not send a message while its photo is still loading', async () => {
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-photo',
+      preview: '写真の会話',
+      entries: [msg('srv-a0', 'assistant', '最初の返事')],
+    };
+    const mock = installSendMock([thread], {onSend: () => jsonRes({ok: true})});
+    const user = userEvent.setup();
+    await openConversation(user, '写真の会話');
+    await user.type(composer(), '写真つき');
+    const bytes = deferred<ArrayBuffer>();
+    const file = new File([new Uint8Array([1, 2, 3, 4])], 'slow.png', {type: 'image/png'});
+    file.arrayBuffer = () => bytes.promise;
+    fireEvent.paste(composer(), {
+      clipboardData: {
+        files: [file],
+        items: [{kind: 'file', type: 'image/png', getAsFile: () => file}],
+        getData: () => '',
+      },
+    });
+    await waitFor(() =>
+      expect(
+        (screen.getByRole('button', {name: 'メッセージを送信'}) as HTMLButtonElement).disabled,
+      ).toBe(true),
+    );
+    fireEvent.click(screen.getByRole('button', {name: 'メッセージを送信'}));
+    await pause(30);
+    expect(mock.sendCalls).toHaveLength(0);
+    bytes.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
+    await screen.findByRole('list', {name: '添付予定のファイル'});
+    await waitFor(() =>
+      expect(
+        (screen.getByRole('button', {name: 'メッセージを送信'}) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    await user.click(sendButton());
+    await waitFor(() => expect(mock.sendCalls).toHaveLength(1));
+    expect(mock.sendCalls[0]?.body.text).toBe('写真つき');
+    const attachments = mock.sendCalls[0]?.body.attachments as unknown[];
+    expect(attachments).toHaveLength(1);
+  });
+
+  it.each([
+    {botState: 'waiting', withPhoto: false},
+    {botState: 'waiting', withPhoto: true},
+    {botState: 'working', withPhoto: false},
+    {botState: 'working', withPhoto: true},
+  ])(
+    'shows a delivered message once with real Orca numbering when the bot is $botState (photo: $withPhoto)',
+    async ({botState, withPhoto}) => {
+      const sessionId = `sess-real-${botState}-${withPhoto ? 'p' : 't'}`;
+      const text = `本物の番号の文-${botState}-${withPhoto ? '写真' : '文だけ'}`;
+      const working = botState === 'working';
+      const baseEntries = [msg(`${sessionId}-a0`, 'assistant', '最初の返事')];
+      const thread: MockThreadState = {
+        sessionId,
+        preview: `届く会話-${sessionId}`,
+        entries: baseEntries,
+        working,
+      };
+      let sentId = '';
+      const mock = installSendMock([thread], {
+        onSend: (_id, body) => {
+          sentId = String(body.clientOperationId ?? '');
+          if (working) {
+            thread.submissions = [
+              {
+                clientMessageId: sentId,
+                dispatchState: 'pending',
+                providerItemId: null,
+                queuedMessageId: 'qm-1',
+              },
+            ];
+            thread.entries = [
+              ...baseEntries,
+              msg('queued-qm-1', 'user', text, {queued: true, queuedMessageId: 'qm-1'}),
+            ];
+          }
+          return jsonRes({ok: true, operationId: 'op-real'});
+        },
+      });
+      const user = userEvent.setup();
+      await openConversation(user, `届く会話-${sessionId}`);
+      if (withPhoto) {
+        const file = new File([new Uint8Array([1, 2, 3, 4])], 'photo.png', {
+          type: 'image/png',
+        });
+        await user.upload(
+          screen.getByLabelText('画像やファイルを添付') as HTMLInputElement,
+          file,
+        );
+        await screen.findByAltText('photo.png');
+      }
+      await user.type(composer(), text);
+      await user.click(sendButton());
+      const node = screen.getByText(text);
+      await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+      expect(countText(text)).toBe(1);
+      if (working) {
+        const before = mock.threadGets[sessionId] ?? 0;
+        await user.click(screen.getByRole('button', {name: '会話を更新'}));
+        await waitFor(() => expect(mock.threadGets[sessionId]).toBeGreaterThan(before));
+        expect(countText(text)).toBe(1);
+        expect(screen.getByText('送信待ち')).toBeTruthy();
+      }
+      thread.entries = [
+        ...baseEntries,
+        msg(`orca:${sentId}`, 'user', text, withPhoto
+          ? {images: [{url: `./api/chats/${sessionId}/attachment?token=img1`, alt: 'photo.png'}]}
+          : {}),
+        msg(`${sessionId}-a1`, 'assistant', '届きました'),
+      ];
+      thread.submissions = [
+        {
+          clientMessageId: sentId,
+          dispatchState: 'accepted',
+          providerItemId: `claude:${sessionId}:u1`,
+        },
+      ];
+      thread.working = false;
+      const beforeDelivered = mock.threadGets[sessionId] ?? 0;
+      await user.click(screen.getByRole('button', {name: '会話を更新'}));
+      await waitFor(() =>
+        expect(mock.threadGets[sessionId]).toBeGreaterThan(beforeDelivered),
+      );
+      await waitFor(() => expect(screen.getByText('届いた')).toBeTruthy());
+      expect(screen.queryByText('送信待ち')).toBeNull();
+      expect(screen.queryByText('まだ届いていない文')).toBeNull();
+      expect(countText(text)).toBe(1);
+      expect(screen.getByText(text)).toBe(node);
+      if (withPhoto) {
+        expect(screen.getByAltText('photo.png')).toBeTruthy();
+      }
+      expect(screen.getByText('届きました')).toBeTruthy();
+    },
+  );
+
+  it('drops the pending row when the accepted message is older than the last 100 entries', async () => {
+    const sessionId = 'sess-older-accepted';
+    const text = '古い受け取りの文';
+    const baseEntries = [msg('a0', 'assistant', '最初の返事')];
+    const thread: MockThreadState = {
+      sessionId,
+      preview: '古い受け取りの会話',
+      entries: baseEntries,
+      working: true,
+    };
+    let sentId = '';
+    const mock = installSendMock([thread], {
+      onSend: (_id, body) => {
+        sentId = String(body.clientOperationId ?? '');
+        thread.submissions = [
+          {
+            clientMessageId: sentId,
+            dispatchState: 'pending',
+            providerItemId: null,
+            queuedMessageId: 'qm-old',
+          },
+        ];
+        thread.entries = [
+          ...baseEntries,
+          msg('queued-qm-old', 'user', text, {queued: true, queuedMessageId: 'qm-old'}),
+        ];
+        return jsonRes({ok: true, operationId: 'op-old'});
+      },
+    });
+    const user = userEvent.setup();
+    await openConversation(user, '古い受け取りの会話');
+    await user.type(composer(), text);
+    await user.click(sendButton());
+    await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+    let before = mock.threadGets[sessionId] ?? 0;
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    await waitFor(() => expect(mock.threadGets[sessionId]).toBeGreaterThan(before));
+    expect(screen.getByText('まだ届いていない文')).toBeTruthy();
+
+    thread.entries = Array.from({length: 100}, (_, idx) =>
+      msg(`tail-${idx}`, idx % 2 === 0 ? 'assistant' : 'user', `長い作業 ${idx + 1}`),
+    );
+    thread.submissions = [
+      {
+        clientMessageId: sentId,
+        dispatchState: 'accepted',
+        providerItemId: `claude:${sessionId}:u1`,
+      },
+    ];
+    thread.working = false;
+    before = mock.threadGets[sessionId] ?? 0;
+    await user.click(screen.getByRole('button', {name: '会話を更新'}));
+    await waitFor(() => expect(mock.threadGets[sessionId]).toBeGreaterThan(before));
+    await waitFor(() => expect(screen.queryByText('まだ届いていない文')).toBeNull());
+    expect(screen.queryByText('送信待ち')).toBeNull();
+    expect(countText(text)).toBe(0);
+  });
+
+  it.each([{withPhoto: false}, {withPhoto: true}])(
+    'keeps a sent message delivered through a long reply and a conversation switch (photo: $withPhoto)',
+    async ({withPhoto}) => {
+      const variant = withPhoto ? '写真' : '文だけ';
+      const sessionA = `sess-long-${withPhoto ? 'p' : 't'}`;
+      const sessionB = `sess-other-${withPhoto ? 'p' : 't'}`;
+      const text = `長い作業の文-${variant}`;
+      const baseEntries = [msg(`${sessionA}-a0`, 'assistant', '最初の返事')];
+      const threadA: MockThreadState = {
+        sessionId: sessionA,
+        preview: `長い作業-${variant}`,
+        entries: baseEntries,
+        working: true,
+      };
+      const threadB: MockThreadState = {
+        sessionId: sessionB,
+        preview: `別の会話-${variant}`,
+        entries: [msg(`${sessionB}-a0`, 'assistant', '別の会話の返事')],
+      };
+      let sentId = '';
+      const mock = installSendMock([threadA, threadB], {
+        onSend: (_id, body) => {
+          sentId = String(body.clientOperationId ?? '');
+          threadA.submissions = [
+            {
+              clientMessageId: sentId,
+              dispatchState: 'pending',
+              providerItemId: null,
+              queuedMessageId: 'qm-long',
+            },
+          ];
+          threadA.entries = [
+            ...baseEntries,
+            msg('queued-qm-long', 'user', text, {queued: true, queuedMessageId: 'qm-long'}),
+          ];
+          return jsonRes({ok: true, operationId: 'op-long'});
+        },
+      });
+      const user = userEvent.setup();
+      await openConversation(user, `長い作業-${variant}`);
+      if (withPhoto) {
+        const file = new File([new Uint8Array([1, 2, 3, 4])], 'photo.png', {
+          type: 'image/png',
+        });
+        await user.upload(
+          screen.getByLabelText('画像やファイルを添付') as HTMLInputElement,
+          file,
+        );
+        await screen.findByAltText('photo.png');
+      }
+      await user.type(composer(), text);
+      await user.click(sendButton());
+      const node = screen.getByText(text);
+      await waitFor(() => expect(screen.getByText('送信待ち')).toBeTruthy());
+      let before = mock.threadGets[sessionA] ?? 0;
+      await user.click(screen.getByRole('button', {name: '会話を更新'}));
+      await waitFor(() => expect(mock.threadGets[sessionA]).toBeGreaterThan(before));
+      expect(screen.getByText('送信待ち')).toBeTruthy();
+
+      threadA.entries = [
+        ...baseEntries,
+        msg(`orca:${sentId}`, 'user', text, withPhoto
+          ? {images: [{url: `./api/chats/${sessionA}/attachment?token=img1`, alt: 'photo.png'}]}
+          : {}),
+        msg(`${sessionA}-a1`, 'assistant', '作業を始めます'),
+      ];
+      threadA.submissions = [
+        {
+          clientMessageId: sentId,
+          dispatchState: 'accepted',
+          providerItemId: `claude:${sessionA}:u1`,
+        },
+      ];
+      threadA.working = false;
+      before = mock.threadGets[sessionA] ?? 0;
+      await user.click(screen.getByRole('button', {name: '会話を更新'}));
+      await waitFor(() => expect(mock.threadGets[sessionA]).toBeGreaterThan(before));
+      await waitFor(() => expect(screen.getByText('届いた')).toBeTruthy());
+      expect(countText(text)).toBe(1);
+      expect(screen.getByText(text)).toBe(node);
+      if (withPhoto) {
+        expect(screen.getByAltText('photo.png')).toBeTruthy();
+      }
+
+      const longEntries = Array.from({length: 105}, (_, idx) =>
+        msg(`${sessionA}-long-${idx}`, 'assistant', `作業の記録 ${idx + 1}`),
+      );
+      longEntries[longEntries.length - 1] = msg(
+        `${sessionA}-long-final`,
+        'assistant',
+        '長い返事が終わりました',
+      );
+      threadA.entries = longEntries.slice(-100);
+      before = mock.threadGets[sessionA] ?? 0;
+      await user.click(screen.getByRole('button', {name: '会話を更新'}));
+      await waitFor(() => expect(mock.threadGets[sessionA]).toBeGreaterThan(before));
+      expect(await screen.findByText('長い返事が終わりました')).toBeTruthy();
+      expect(screen.queryByText('まだ届いていない文')).toBeNull();
+      expect(screen.queryByText('送信待ち')).toBeNull();
+      expect(countText(text)).toBe(0);
+
+      await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+      await user.click(await screen.findByText(`別の会話-${variant}`));
+      expect(await screen.findByText('別の会話の返事')).toBeTruthy();
+      await user.click(screen.getByRole('button', {name: '一覧へ戻る'}));
+      before = mock.threadGets[sessionA] ?? 0;
+      await user.click(await screen.findByText(`長い作業-${variant}`));
+      await waitFor(() => expect(mock.threadGets[sessionA]).toBeGreaterThan(before));
+      expect(await screen.findByText('長い返事が終わりました')).toBeTruthy();
+      expect(screen.queryByText('まだ届いていない文')).toBeNull();
+      expect(screen.queryByText('送信待ち')).toBeNull();
+      expect(countText(text)).toBe(0);
+    },
+  );
+
+  it('shows the pending labels in English by default', async () => {
+    window.history.replaceState({}, '', '/?lang=en');
+    const thread: MockThreadState = {
+      sessionId: 'sess-send-en',
+      preview: 'English conversation',
+      entries: [msg('en-a0', 'assistant', 'First reply')],
+    };
+    const gate = deferred<Response>();
+    installSendMock([thread], {onSend: () => gate.promise});
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('navigation', {name: 'Main navigation'});
+    await user.click(screen.getByRole('button', {name: /^Chats$/}));
+    await user.click(await screen.findByText('English conversation'));
+    await screen.findByRole('log', {name: 'Conversation history'});
+    const input = screen.getByLabelText('Message bot');
+    await user.type(input, 'Waiting text');
+    await user.click(screen.getByRole('button', {name: 'Send message'}));
+    expect(await screen.findByText('Sending...')).toBeTruthy();
+    expect(screen.getByText('Not delivered yet')).toBeTruthy();
+    await act(async () => {
+      gate.resolve(jsonRes({ok: true}));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('Queued')).toBeTruthy());
   });
 });
