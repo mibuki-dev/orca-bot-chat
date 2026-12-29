@@ -1,0 +1,63 @@
+{
+  "name": "orca-bot-chat",
+  "version": "0.2.0",
+  "description": "Orca Bot Chat: unofficial phone chat app for your Orca bots. Self-hosted, MIT.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "plugin/cli.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "orca-bot-chat": "bin/orca-bot-chat.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "deploy/",
+    "server/*.mjs"
+  ],
+  "scripts": {
+    "theme:build": "astryx theme build src/themes/default/defaultTheme.ts",
+    "predev": "npm run theme:build",
+    "dev": "vite --host 127.0.0.1",
+    "build": "npm run theme:build && tsc --noEmit && vite build",
+    "prepack": "npm run build",
+    "start": "node bin/orca-bot-chat.mjs",
+    "pretest": "npm run theme:build",
+    "test": "vitest run src/app/App.test.tsx server/server.test.ts server/cli.test.ts server/demo.test.ts server/linkIcons.test.ts server/sw.test.ts server/usageLedger.test.ts server/providerUsage.test.ts server/usageFetch.test.ts server/usageCollector.test.ts src/components/patterns/patterns.test.tsx src/components/icons/AnimatedIcon.test.tsx src/themes/default/icons.test.tsx src/features/links/externalLink.test.ts src/features/links/linkSite.test.ts src/features/usage/UsageView.test.tsx plugin/tests/tailscale.test.ts plugin/tests/worker.test.ts plugin/tests/panel.test.ts",
+    "plugin:build": "npm run build && tsc -p plugin/tsconfig.json --noEmit && node scripts/build-plugin.mjs",
+    "capture:images": "node scripts/capture-demo-images.mjs",
+    "icon:add": "node scripts/add-animated-icon.mjs",
+    "preview": "vite preview --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@astryxdesign/core": "0.7.24",
+    "@astryxdesign/theme-neutral": "0.7.24",
+    "@stylexjs/stylex": "^0.19.0",
+    "@tanstack/react-query": "^5.107.1",
+    "@types/ws": "^8.18.2",
+    "lucide-react": "^1.66.0",
+    "motion": "^15.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tweetnacl": "^1.0.3",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "0.7.24",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.10",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "playwright": "^1.66.1",
+    "typescript": "^7.0.2",
+    "uqr": "^0.1.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.0"
+  }
+}

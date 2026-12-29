@@ -1,0 +1,13 @@
+node_modules/
+dist/
+docs/evidence/
+.env
+.env.*
+!.env.example
+src/themes/default/default.css
+src/themes/default/default.js
+src/themes/default/default.d.ts
+src/themes/default/default.css.d.ts
+src/themes/default/default.variants.d.ts
+src/themes/default/default.modules/
+src/themes/default/defaultTheme.doc.mjs

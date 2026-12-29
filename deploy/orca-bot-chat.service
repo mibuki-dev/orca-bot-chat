@@ -1,0 +1,24 @@
+# systemd --user sample for Orca Bot Chat (unofficial).
+# Replace __INSTALL_DIR__ with the folder where orca-bot-chat is installed
+# (for example, a copy in your home folder).
+# To expose it with Tailscale Serve, put
+#   ORCA_BOT_CHAT_PUBLIC_ORIGIN=https://<your-tailnet-host>:9900
+# in ~/.config/orca-bot-chat/service.env.
+[Unit]
+Description=Orca Bot Chat (unofficial, owner devices only)
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=__INSTALL_DIR__
+ExecStart=/usr/bin/env node __INSTALL_DIR__
+Environment=ORCA_BOT_CHAT_HOST=127.0.0.1
+Environment=ORCA_BOT_CHAT_PORT=19900
+EnvironmentFile=-%h/.config/orca-bot-chat/service.env
+Environment=ORCA_BOT_CHAT_ACCESS_CONFIG=%h/.config/orca-bot-chat/access.json
+UMask=0077
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

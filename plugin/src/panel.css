@@ -1,0 +1,151 @@
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  background: var(--orca-background, #ffffff);
+  color: var(--orca-foreground, #151514);
+  font-family: var(--orca-font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 13px;
+}
+
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  max-width: 420px;
+  box-sizing: border-box;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--orca-muted-foreground, #8a8a82);
+}
+
+.state[data-state='running'] .dot {
+  background: #15803d;
+}
+
+.action,
+.install {
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 7px;
+  border: 1px solid var(--orca-border, rgba(20, 20, 19, 0.15));
+  background: var(--orca-primary, #151514);
+  color: var(--orca-primary-foreground, #ffffff);
+  cursor: pointer;
+}
+
+.action[data-action='stop'] {
+  background: transparent;
+  color: var(--orca-foreground, #151514);
+}
+
+.action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.error {
+  color: var(--orca-destructive, #b91c1c);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.error:empty {
+  display: none;
+}
+
+.phone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.qr {
+  width: 176px;
+  height: 176px;
+  padding: 8px;
+  box-sizing: border-box;
+  background: #ffffff;
+  border: 1px solid var(--orca-border, rgba(20, 20, 19, 0.12));
+  border-radius: 10px;
+}
+
+.qr svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.phone-url {
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  word-break: break-all;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--orca-muted, #f3f3f1);
+  user-select: all;
+}
+
+.next {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.next-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--orca-muted-foreground, #6b6b63);
+}
+
+.command {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--orca-muted, #f3f3f1);
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+.install {
+  background: var(--orca-secondary, #f3f3f1);
+  color: var(--orca-foreground, #151514);
+}

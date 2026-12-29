@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd sample for Orca Bot Chat (unofficial).
+     Replace __HOME__ with your home folder, __INSTALL_DIR__ with the install folder,
+     and __NODE_BIN__ with the node binary path.
+     Save as ~/Library/LaunchAgents/local.orca-bot-chat.plist.
+     To expose it with Tailscale Serve, set ORCA_BOT_CHAT_PUBLIC_ORIGIN to
+     https://<your-tailnet-host>:9900. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.orca-bot-chat</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE_BIN__</string>
+    <string>__INSTALL_DIR__</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__INSTALL_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ORCA_BOT_CHAT_HOST</key>
+    <string>127.0.0.1</string>
+    <key>ORCA_BOT_CHAT_PORT</key>
+    <string>19900</string>
+    <key>ORCA_BOT_CHAT_ACCESS_CONFIG</key>
+    <string>__HOME__/.config/orca-bot-chat/access.json</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/orca-bot-chat.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/orca-bot-chat.log</string>
+</dict>
+</plist>
