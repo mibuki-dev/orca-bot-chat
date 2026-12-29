@@ -50,6 +50,8 @@ The command prints English messages; the URL follows `Open:`. The app opens in E
 
 ## Connect to your Orca
 
+In Orca's **Settings → Plugins**, this plugin is listed as **Bot Chat for Orca**; names starting with Orca are reserved for official plugins.
+
 1. With Orca open, run this once in the folder where you ran the commands above (the folder that contains `orca-bot-chat`, not inside it):
 
    ```sh

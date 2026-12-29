@@ -2,8 +2,8 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "bot-chat-mobile",
-  "name": "Orca Bot Chat",
-  "version": "0.2.0",
+  "name": "Bot Chat for Orca",
+  "version": "0.2.1",
   "description": "Unofficial chat app for your Orca bots, made for your phone. Start it from the sidebar, scan the QR code, and answer every bot's questions in one list.",
   "author": {
     "name": "Mibuki",
